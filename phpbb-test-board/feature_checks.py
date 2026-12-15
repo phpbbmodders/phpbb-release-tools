@@ -657,6 +657,86 @@ def check_tlink(b: Board) -> None:
        + (f": {warnings[0][:150]}" if warnings else ""))
 
 
+def check_topicdescription(b: Board) -> None:
+    """Topic description: the ACP length limit, the posting form counter and the length errors.
+
+    Restores the limit to its starting value afterwards.
+    """
+    forum = b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0]
+    has_limit = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'topicdescription_max_chars'")
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    page_url = f"{b.base}/posting.php?mode=post&f={forum}&sid={sid}"
+    page = admin.get(page_url).text
+    ok('name="topic_desc"' in page, "the new-topic form has the description field")
+    if not has_limit:
+        print("  [skip] this version has no configurable length limit")
+        return
+    start = str(has_limit[0][0])
+    ok(f'maxlength="{start}"' in page and f"Characters left: {start}" in page,
+       f"the field allows {start} characters and the counter starts at {start}")
+    ok(re.search(r"topicdescription/[^\"]*topic_description\.js", page), "the counter script is loaded")
+
+    settings_url = f"{b.base}/adm/index.php?i=acp_board&mode=post&sid={sid}"
+    settings = admin.get(settings_url).text
+    ok('name="config[topicdescription_max_chars]"' in settings, "ACP Post settings has the length setting")
+
+    def save_limit(value: str) -> str:
+        form = admin.get(settings_url).text
+        action, fields = form_fields(form, "acp_board")
+        # Send the page's text and number fields as a browser would: Post settings
+        # reads config[allowed_schemes_links] on every save.
+        current = {html.unescape(name): html.unescape(val) for name, val in re.findall(
+            r'<input[^>]*type="(?:text|number)"[^>]*name="(config\[[^"]+\])"[^>]*value="([^"]*)"', form)}
+        return post_back(admin, f"{b.base}/adm", settings_url, action,
+                         {**fields, **current, "config[topicdescription_max_chars]": value, "submit": "Submit"})
+
+    def limit() -> str:
+        return str(b.sql("SELECT config_value FROM phpbb_config "
+                         "WHERE config_name = 'topicdescription_max_chars'")[0][0])
+
+    try:
+        save_limit("300")
+        ok(limit() == start, "a limit above the 255-character column is refused")
+        save_limit("255")
+        ok(limit() == "255", "the full 255 can be set")
+        save_limit("200")
+        ok(limit() == "200", "a limit of 200 is saved")
+        b.purge_cache()
+
+        def post(desc: str) -> tuple:
+            """Submit a new topic; return (its title, the page phpBB answered with)."""
+            form = admin.get(page_url).text
+            action, fields = form_fields(form, "postform")
+            title = "topicdesc probe " + secrets.token_hex(4)
+            answer = post_back(admin, b.base, page_url, action, {
+                **fields, "subject": title, "message": "topic description probe",
+                "topic_desc": desc, "post": "Submit"})
+            return title, answer
+
+        form = admin.get(page_url).text
+        ok('maxlength="200"' in form and "Characters left: 200" in form, "the form follows the new limit")
+
+        desc = ("Two hundred characters & more " * 10)[:200]
+        title, _ = post(desc)
+        row = b.sql("SELECT topic_desc FROM phpbb_topics WHERE topic_title = ?", (title,))
+        ok(row and html.unescape(row[0][0]) == desc, "a 200-character description is saved whole")
+
+        title, answer = post("x" * 201)
+        ok("The topic description is 201 characters long. The maximum allowed is 200." in answer
+           and not b.sql("SELECT 1 FROM phpbb_topics WHERE topic_title = ?", (title,)),
+           "a 201-character description gets an error and no topic is posted")
+        ok("Characters left: -1" in answer, "the redisplayed form counts the typed text, not its escaped form")
+
+        title, answer = post("&" * 60)
+        ok("too long to save" in answer
+           and not b.sql("SELECT 1 FROM phpbb_topics WHERE topic_title = ?", (title,)),
+           "a description too long for the column once escaped gets an error instead of being cut")
+    finally:
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'topicdescription_max_chars'", (start,))
+        b.purge_cache()
+
+
 def check_activity24hours(b: Board) -> None:
     def block(body: str) -> str:
         m = re.search(r'<div class="stat-block 24stats">(.*?)</div>', body, re.S)
@@ -2273,6 +2353,7 @@ CHECKS = {
     "phpbbmodders/elonw": check_elonw,
     "phpbbmodders/genders": check_genders,
     "rmcgirr83/activity24hours": check_activity24hours,
+    "rmcgirr83/topicdescription": check_topicdescription,
     "phpbbmodders/contactadmin": check_contactadmin,
     "phpbbmodders/useridviewtopic": check_useridviewtopic,
     "phpbbmodders/wiki": check_wiki,
