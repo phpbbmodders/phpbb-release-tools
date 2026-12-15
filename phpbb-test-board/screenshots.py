@@ -1696,6 +1696,50 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
     shoot.shot("transfer-closed-topic", f"viewtopic.php?t={copied_topic}", selector=".post:has(.content a[href*='/db/'])")
 
 
+def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """rmcgirr83/topicdescription: the characters-left counter on the new topic form, the
+    maximum length setting in ACP Post settings, and the error for a description that is too long.
+
+    Needs a board with forums: run with --seed and seed-forum's
+    bin/seed-standard-fixtures.php. The limit is set to 200 for every shot.
+    The error shot posts a description longer than 200 characters; the
+    field's maxlength is removed first, as a pasted or scripted value would
+    bypass it. Both posting shots hide the message editor below the fields.
+    """
+    forum, _ = busiest_forum_and_topic(board)
+    set_config(board, {"topicdescription_max_chars": "200"})
+    description = "A short summary of what this topic is about, shown under its title in topic lists"
+    editor_hidden = "#postingbox fieldset.fields1 > *:not(dl):not(.error) { display: none; }"
+
+    def show_field_start(p) -> None:
+        p.add_style_tag(content=editor_hidden)
+        p.locator("#topic_desc").evaluate("e => { e.blur(); e.setSelectionRange(0, 0); e.scrollLeft = 0; }")
+
+    def type_description(p) -> None:
+        p.fill("#subject", "Welcome to the new board")
+        p.fill("#topic_desc", description)
+        p.wait_for_function("document.getElementById('topic_desc_chars_left').textContent.includes('"
+                            + str(200 - len(description)) + "')")
+        show_field_start(p)
+    shoot.shot("topicdescription-counter", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
+               selector="#postingbox fieldset.fields1", prepare=type_description)
+
+    shoot.shot("topicdescription-acp-setting", "adm/index.php?i=acp_board&mode=post&sid={sid}", admin=True,
+               selector="fieldset:has(#topicdescription_max_chars)")
+
+    def post_too_long(p) -> None:
+        p.fill("#subject", "Welcome to the new board")
+        p.evaluate("document.getElementById('topic_desc').removeAttribute('maxlength')")
+        p.fill("#topic_desc", (description + ". ") * 3)
+        p.fill("#message", "Say hello and tell us a little about yourself.")
+        p.wait_for_timeout(2500)  # phpBB refuses forms submitted too soon after loading
+        p.click("input[name=post]")
+        p.wait_for_selector("#postingbox p.error")
+        show_field_start(p)
+    shoot.shot("topicdescription-too-long", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
+               selector="#postingbox fieldset.fields1", prepare=post_too_long)
+
+
 SHOTS = {
     "phpbbmodders/translationhelper": shots_translationhelper,
     "phpbbmodders/prunenotifications": shots_prunenotifications,
@@ -1722,6 +1766,7 @@ SHOTS = {
     "phpbbmodders/titaniatopictransfer": shots_titaniatopictransfer,
     "phpbbmodders/topicclaim": shots_topicclaim,
     "phpbbmodders/wiki": shots_wiki,
+    "rmcgirr83/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
 
