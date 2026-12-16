@@ -795,7 +795,48 @@ def shots_banhammer(board: Board, shoot: Shooter, args: argparse.Namespace) -> N
                "adm/index.php?i=-phpbbmodders-banhammer-acp-banhammer_module&mode=settings&sid={sid}",
                admin=True, full_page=True)
     shoot.shot("banhammer-banlist", "app.php/banlist?sid={sid}", admin=True)
+    shots_banhammer_profile_and_queue(board, shoot, members)
     shots_banhammer_autoban(board, shoot, members)
+
+
+def shots_banhammer_profile_and_queue(board: Board, shoot: Shooter, banned: list) -> None:
+    """Ban Hammer's form on a member's profile, and its buttons on the MCP post-approval page.
+
+    Uses a seeded ordinary member who isn't banned: opens their profile, clicks
+    "Ban Hammer this user" to show the form, and captures it; then puts one of
+    their posts into the moderation queue and captures the approval page's
+    Ban Hammer buttons in its Moderator options panel.
+    """
+    placeholders = ", ".join("?" for _ in banned) or "''"
+    rows = board.sql("SELECT u.user_id FROM phpbb_users u JOIN phpbb_posts p ON p.poster_id = u.user_id "
+                     f"WHERE u.user_type = 0 AND u.username NOT IN ({placeholders}) "
+                     "AND p.post_id NOT IN (SELECT topic_first_post_id FROM phpbb_topics) "
+                     "AND u.user_id NOT IN (SELECT ug.user_id FROM phpbb_user_group ug "
+                     "JOIN phpbb_acl_groups ag ON ag.group_id = ug.group_id "
+                     "JOIN phpbb_acl_roles r ON r.role_id = ag.auth_role_id "
+                     "WHERE r.role_type = 'm_') "
+                     "GROUP BY u.user_id ORDER BY u.user_id DESC LIMIT 1", tuple(banned))
+    if not rows:
+        print("  [skip] banhammer-profile-form, banhammer-mcp-queue: no unbanned member with a reply; use --seed")
+        return
+    member = rows[0][0]
+
+    def open_form(p) -> None:
+        p.locator(".bh-click").first.click()
+        p.wait_for_selector("#bh-options", state="visible")
+    shoot.shot("banhammer-profile-form", f"memberlist.php?mode=viewprofile&u={member}&sid={{sid}}",
+               admin=True, selector="div.panel:has(#bh-options)", prepare=open_form)
+
+    post, topic = board.sql("SELECT post_id, topic_id FROM phpbb_posts WHERE poster_id = ? "
+                            "AND post_id NOT IN (SELECT topic_first_post_id FROM phpbb_topics) "
+                            "ORDER BY post_id DESC LIMIT 1", (member,))[0]
+    board.sql("UPDATE phpbb_posts SET post_visibility = 0 WHERE post_id = ?", (post,))
+    board.sql("UPDATE phpbb_topics SET topic_posts_approved = topic_posts_approved - 1, "
+              "topic_posts_unapproved = topic_posts_unapproved + 1 WHERE topic_id = ?", (topic,))
+    board.purge_cache()
+    mod_options_panel = "xpath=//h3[normalize-space()='Moderator options']/ancestor::div[contains(@class, 'panel')][1]"
+    shoot.shot("banhammer-mcp-queue", f"mcp.php?i=queue&mode=approve_details&p={post}&sid={{sid}}",
+               admin=True, selector=mod_options_panel)
 
 
 def shots_banhammer_autoban(board: Board, shoot: Shooter, banned: list) -> None:
