@@ -1792,8 +1792,9 @@ NATIONALFLAGS_EXAMPLE_FLAGS = ["us.png", "ca.png", "gb.png", "us.png", "de.png",
 
 
 def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """rmcgirr83/nationalflags: the flags summary on the index, the list of flags, the members of one
-    flag, a flag on a post, the flag choice in the UCP, and the ACP settings and flag list.
+    """phpbbmodders/nationalflags (formerly rmcgirr83/nationalflags): the flags summary on the index,
+    the list of flags, the members of one flag, a flag on a post, the flag choice in the UCP, and the
+    ACP settings and flag list.
 
     Needs a board with members and posts: run with --seed and seed-forum's
     bin/seed-standard-fixtures.php. Flags are turned on (allow_flags is off
@@ -1813,7 +1814,10 @@ def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) 
     board.purge_cache()
     post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
                      (topic,))[0][0]
-    acp = "adm/index.php?i=-rmcgirr83-nationalflags-acp-nationalflags_module&mode={mode}&sid={sid}"
+    # The ACP module from its stored class name, so the shots work under the old and the new vendor name
+    module = board.sql("SELECT module_basename FROM phpbb_modules WHERE module_basename LIKE '%nationalflags_module' "
+                       "AND module_mode = 'config'")[0][0]
+    acp = "adm/index.php?i=" + module.replace("\\", "-") + "&mode={mode}&sid={sid}"
 
     shoot.shot("nationalflags-index", "index.php", selector="#flags")
     shoot.shot("nationalflags-flags-list", "app.php/flags", selector="#page-body")
@@ -1823,6 +1827,8 @@ def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) 
                selector="form#ucp")
     shoot.shot("nationalflags-acp-settings", acp.replace("{mode}", "config"), admin=True, full_page=True)
     shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True)
+
+
 def shots_useridviewtopic(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/useridviewtopic: the poster's user ID on a post, and its switch in the ACP Load settings.
 
@@ -2063,6 +2069,7 @@ SHOTS = {
     "phpbbmodders/topicclaim": shots_topicclaim,
     "phpbbmodders/wiki": shots_wiki,
     "rmcgirr83/nationalflags": shots_nationalflags,
+    "phpbbmodders/nationalflags": shots_nationalflags,
     "phpbbmodders/useridviewtopic": shots_useridviewtopic,
     "phpbbmodders/menu": shots_menu,
     "phpbbmodders/registrationapplications": shots_registrationapplications,
