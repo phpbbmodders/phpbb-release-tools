@@ -1922,7 +1922,7 @@ def shots_registrationapplications(board: Board, shoot: Shooter, args: argparse.
 
 
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """rmcgirr83/topicdescription: descriptions in a forum's topic list and under a topic's
+    """Topic Description: descriptions in a forum's topic list and under a topic's
     title, the characters-left counters on the new topic form, the description settings in
     ACP Post settings, the error for a description that is too long, and, on versions with
     the setting, the error for a missing required description. Run with
@@ -2074,6 +2074,7 @@ SHOTS = {
     "phpbbmodders/menu": shots_menu,
     "phpbbmodders/registrationapplications": shots_registrationapplications,
     "rmcgirr83/topicdescription": shots_topicdescription,
+    "phpbbmodders/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
 
