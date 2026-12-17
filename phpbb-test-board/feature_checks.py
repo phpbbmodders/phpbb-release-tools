@@ -26,7 +26,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -734,6 +734,142 @@ def check_topicdescription(b: Board) -> None:
            "a description too long for the column once escaped gets an error instead of being cut")
     finally:
         b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'topicdescription_max_chars'", (start,))
+        b.purge_cache()
+
+    check_topicdescription_required(b, admin, sid, forum)
+
+
+def check_topicdescription_required(b: Board, admin: requests.Session, sid: str, forum: int) -> None:
+    """Topic description: the "Require a topic description" setting and the topic title counter.
+
+    Skipped on versions without the setting. Turns the setting off again afterwards.
+    """
+    if not b.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'topicdescription_required'"):
+        print("  [skip] this version has no required-description setting")
+        return
+
+    page_url = f"{b.base}/posting.php?mode=post&f={forum}&sid={sid}"
+    settings_url = f"{b.base}/adm/index.php?i=acp_board&mode=post&sid={sid}"
+    empty_error = "You must enter a topic description."
+
+    def required() -> str:
+        return str(b.sql("SELECT config_value FROM phpbb_config "
+                         "WHERE config_name = 'topicdescription_required'")[0][0])
+
+    def save_required(value: str) -> None:
+        form = admin.get(settings_url).text
+        action, fields = form_fields(form, "acp_board")
+        current = {html.unescape(name): html.unescape(val) for name, val in re.findall(
+            r'<input[^>]*type="(?:text|number)"[^>]*name="(config\[[^"]+\])"[^>]*value="([^"]*)"', form)}
+        post_back(admin, f"{b.base}/adm", settings_url, action,
+                  {**fields, **current, "config[topicdescription_required]": value, "submit": "Submit"})
+
+    def submit(session: requests.Session, url: str, data: dict) -> str:
+        form = session.get(url).text
+        action, fields = form_fields(form, "postform")
+        return post_back(session, b.base, url, action, {**fields, "message": "required probe", **data})
+
+    def topic_post(session: requests.Session, desc: str, button: str = "post") -> tuple:
+        title = "topicdesc required " + secrets.token_hex(4)
+        answer = submit(session, f"{b.base}/posting.php?mode=post&f={forum}",
+                        {"subject": title, "topic_desc": desc, button: "x"})
+        return title, answer
+
+    def topic_id(title: str) -> Optional[int]:
+        row = b.sql("SELECT topic_id FROM phpbb_topics WHERE topic_title = ?", (title,))
+        return int(row[0][0]) if row else None
+
+    form = admin.get(page_url).text
+    # Twig's html_attr escaping writes spaces and colons as entities, so compare the unescaped value
+    counter = re.search(r'id="topic_title_chars_left_data"[^>]*data-chars-left-text="([^"]*)"', form)
+    ok(counter and html.unescape(counter.group(1)) == "Characters left: %d",
+       "the new-topic form carries the title counter")
+    reply_form = admin.get(f"{b.base}/posting.php?mode=reply&t=1&sid={sid}").text
+    ok('name="subject"' in reply_form and "topic_title_chars_left_data" not in reply_form,
+       "a reply form has no title counter")
+    ok('name="config[topicdescription_required]"' in admin.get(settings_url).text,
+       "ACP Post settings has the required setting")
+    ok(required() == "0", "the required setting starts off")
+
+    title, _ = topic_post(admin, "")
+    ok(topic_id(title), "setting off: a topic without a description is posted")
+
+    try:
+        save_required("1")
+        ok(required() == "1", "the required setting is saved as Yes")
+        b.purge_cache()
+        form = admin.get(page_url).text
+        ok(re.search(r'id="topic_desc"[^>]*aria-required="true"', form), "the description field is marked required")
+
+        title, answer = topic_post(admin, "")
+        ok(empty_error in answer and not topic_id(title), "setting on: an empty description gets an error")
+        title, answer = topic_post(admin, "   ")
+        ok(empty_error in answer and not topic_id(title), "a description of only spaces gets an error")
+        _, answer = topic_post(admin, "", "preview")
+        ok(empty_error not in answer, "previewing without a description gives no error")
+        title, _ = topic_post(admin, "a description")
+        tid = topic_id(title)
+        ok(tid, "a topic with a description is posted")
+
+        if tid:
+            first = b.sql("SELECT topic_first_post_id FROM phpbb_topics WHERE topic_id = ?", (tid,))[0][0]
+            answer = submit(admin, f"{b.base}/posting.php?mode=reply&t={tid}",
+                            {"subject": "Re: " + title, "post": "Submit"})
+            replies = b.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? AND post_id <> ?", (tid, first))
+            ok(empty_error not in answer and replies, "a reply needs no description")
+            answer = submit(admin, f"{b.base}/posting.php?mode=edit&p={first}",
+                            {"subject": title, "topic_desc": "", "post": "Submit"})
+            kept = b.sql("SELECT topic_desc FROM phpbb_topics WHERE topic_id = ?", (tid,))[0][0]
+            ok(empty_error in answer and kept == "a description",
+               "editing the first post to an empty description gets an error")
+            if replies:
+                answer = submit(admin, f"{b.base}/posting.php?mode=edit&p={replies[0][0]}",
+                                {"subject": "Re: " + title, "post": "Submit"})
+                ok(empty_error not in answer, "editing a reply needs no description")
+
+        # A poster without "Can describe topics" never sees the field, so it can't be required of them
+        password = secrets.token_urlsafe(12)
+        name = "tdnoperm" + secrets.token_hex(3)
+        user_id = b.add_user(name, password)
+        option = b.sql("SELECT auth_option_id FROM phpbb_acl_options WHERE auth_option = 'f_topic_desc'")[0][0]
+        b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+              "VALUES (?, ?, ?, 0, 0)", (user_id, forum, option))
+        b.sql("UPDATE phpbb_users SET user_permissions = '' WHERE user_id = ?", (user_id,))
+        b.purge_cache()
+        member = requests.Session()
+        member_sid = b.login(member, name, password)
+        form = member.get(f"{b.base}/posting.php?mode=post&f={forum}&sid={member_sid}").text
+        ok('name="topic_desc"' not in form and 'id="topic_title_chars_left_data"' in form,
+           "without the permission: no description field, but the title counter")
+        title, answer = topic_post(member, "")
+        ok(empty_error not in answer and topic_id(title), "without the permission: a topic is posted")
+
+        # Someone without the permission (a moderator, say) edits a first post: the field isn't
+        # on their form, and the topic's description must survive the edit
+        title, _ = topic_post(admin, "keep me")
+        tid = topic_id(title)
+        admin_id = b.sql("SELECT user_id FROM phpbb_users WHERE username = ?", (b.admin_user,))[0][0]
+        b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+              "VALUES (?, ?, ?, 0, 0)", (admin_id, forum, option))
+        b.sql("UPDATE phpbb_users SET user_permissions = '' WHERE user_id = ?", (admin_id,))
+        b.purge_cache()
+        try:
+            if tid:
+                first = b.sql("SELECT topic_first_post_id FROM phpbb_topics WHERE topic_id = ?", (tid,))[0][0]
+                edit_url = f"{b.base}/posting.php?mode=edit&p={first}"
+                ok('name="topic_desc"' not in admin.get(edit_url).text, "without the permission: no field on the edit form")
+                answer = submit(admin, edit_url, {"subject": title, "post": "Submit"})
+                kept = b.sql("SELECT topic_desc FROM phpbb_topics WHERE topic_id = ?", (tid,))[0][0]
+                ok(empty_error not in answer and kept == "keep me",
+                   "without the permission: editing the first post keeps the description")
+            else:
+                ok(False, "the topic for the edit check was posted")
+        finally:
+            b.sql("DELETE FROM phpbb_acl_users WHERE user_id = ? AND auth_option_id = ?", (admin_id, option))
+            b.sql("UPDATE phpbb_users SET user_permissions = '' WHERE user_id = ?", (admin_id,))
+            b.purge_cache()
+    finally:
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'topicdescription_required'")
         b.purge_cache()
 
 
