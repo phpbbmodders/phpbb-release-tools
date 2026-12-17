@@ -1786,9 +1786,10 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
 
 
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """rmcgirr83/topicdescription: the characters-left counters on the new topic form, the
-    description settings in ACP Post settings, the error for a description that is too long,
-    and, on versions with the setting, the error for a missing required description.
+    """rmcgirr83/topicdescription: descriptions in a forum's topic list and under a topic's
+    title, the characters-left counters on the new topic form, the description settings in
+    ACP Post settings, the error for a description that is too long, and, on versions with
+    the setting, the error for a missing required description.
 
     Needs a board with forums: run with --seed and seed-forum's
     bin/seed-standard-fixtures.php. The limit is set to 200 for every shot.
@@ -1796,8 +1797,42 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
     field's maxlength is removed first, as a pasted or scripted value would
     bypass it. Both posting shots hide the message editor below the fields.
     """
-    forum, _ = busiest_forum_and_topic(board)
+    forum, topic = busiest_forum_and_topic(board)
     set_config(board, {"topicdescription_max_chars": "200"})
+
+    # Give the fixture topics descriptions, so the topic list and topic view show them
+    summaries = {
+        "Welcome to the community": "Start here: what this board is for and how to find your way around",
+        "Introduce yourself": "Say hello and tell us a little about what you work on",
+        "A useful reference": "Links and notes worth keeping close at hand",
+        "Weekend project": "What everyone built this weekend, with photos",
+        "Community guidelines": "The few rules that keep discussions friendly",
+        "Reading list": "Books and articles members recommend",
+        "Share your workspace": "Desks, tools and setups from around the community",
+        "Project progress": "Weekly updates on the shared project",
+        "Frequently asked questions": "Answers to the questions new members ask most",
+        "Archived discussion": "An older thread kept for reference",
+        "Staff planning": "Notes for the staff team",
+        "Next community meetup": "Date, place and who is coming",
+    }
+    for title, summary in summaries.items():
+        board.sql("UPDATE phpbb_topics SET topic_desc = ? WHERE topic_title = ?", (summary, title))
+    board.purge_cache()
+    shoot.shot("topicdescription-topic-list", f"viewforum.php?f={forum}",
+               selector=".forumbg:not(.announcement) ul.topiclist.topics")
+
+    def wrap_title(p) -> None:
+        p.evaluate("""() => {
+            const title = document.querySelector('h2.topic-title');
+            const description = title.nextElementSibling;
+            const box = document.createElement('div');
+            box.id = 'shot-title';
+            box.style.display = 'inline-block';
+            box.style.paddingRight = '16px';
+            title.before(box);
+            box.append(title, description);
+        }""")
+    shoot.shot("topicdescription-topic", f"viewtopic.php?t={topic}", selector="#shot-title", prepare=wrap_title)
     description = "A short summary of what this topic is about, shown under its title in topic lists"
     editor_hidden = "#postingbox fieldset.fields1 > *:not(dl):not(.error) { display: none; }"
 
