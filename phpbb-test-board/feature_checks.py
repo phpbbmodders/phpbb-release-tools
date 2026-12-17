@@ -1405,8 +1405,9 @@ def check_contactadmin(b: Board) -> None:
 
 def check_nationalflags(b: Board) -> None:
     """phpbbmodders/nationalflags: ACP settings (a forged form is refused), adding a flag by upload,
-    a member choosing a flag in the UCP (a flag that doesn't exist is refused), the index list, the
-    flag pages and preview route, and deleting a flag, which clears it from its members.
+    the ACP flag list, renaming a flag to another flag's name (refused), a member choosing a flag in
+    the UCP (a flag that doesn't exist is refused), the index and memberlist lists, the flag pages and
+    preview route, and deleting a flag, which clears it from its members.
 
     Restores the settings it changes and removes the test flag and member's choice afterwards.
     """
@@ -1470,6 +1471,20 @@ def check_nationalflags(b: Board) -> None:
             served = admin.get(f"{b.base}/{b.route('flag-image/' + flag_image[7:])}", timeout=20)
             ok(served.ok and served.headers.get("Content-Type") == "image/png" and served.content == image,
                "the uploaded image is served by the flag-image route")
+        listing = admin.get(manage_url, timeout=20)
+        ok(listing.ok and "action=edit" in listing.text and "SQL ERROR" not in listing.text,
+           "the ACP flag list loads")
+
+        # Renaming the flag to another flag's name is refused, as adding one is
+        other = b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id <> ? ORDER BY flag_id", (flag_id,))
+        if other:
+            edit_url = f"{manage_url}&flag_id={flag_id}&action=edit"
+            action, fields = form_fields(admin.get(edit_url, timeout=20).text, "acp_add_flag")
+            body = post_back(admin, f"{b.base}/adm", edit_url, action,
+                             {**fields, "flag_name": html.unescape(str(other[0][0])), "submit": "Submit"})
+            ok("A flag with that name already exists" in body
+               and b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id = ?", (flag_id,))[0][0] == flag_name,
+               "renaming a flag to another flag's name is refused")
 
         # A member chooses the flag; a flag that doesn't exist is refused
         msid = b.login(member, member_name, password)
@@ -1493,6 +1508,8 @@ def check_nationalflags(b: Board) -> None:
         guest = requests.Session()
         index = guest.get(f"{b.base}/index.php", timeout=20).text
         ok(flag_name in index, "the index lists the most chosen flags")
+        ok(flag_name in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
+           "the memberlist lists the most chosen flags")
         listing = guest.get(f"{b.base}/{b.route('flags')}", timeout=20)
         ok(listing.ok and flag_name in listing.text, "the flags page lists the flag")
         users = guest.get(f"{b.base}/{b.route(f'flags/{flag_id}')}", timeout=20)
@@ -1511,6 +1528,10 @@ def check_nationalflags(b: Board) -> None:
         if uploads:
             gone = admin.get(f"{b.base}/{b.route('flag-image/' + flag_image[7:])}", timeout=20)
             ok(gone.status_code == 404, "the deleted flag's uploaded image is removed")
+        if not b.sql("SELECT 1 FROM phpbb_users WHERE user_flag > 0"):
+            b.purge_cache()
+            ok('id="flags"' not in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
+               "with no flags chosen, the memberlist shows no empty flags box")
     finally:
         b.sql("DELETE FROM phpbb_flags WHERE flag_name = ?", (flag_name,))
         b.sql("UPDATE phpbb_users SET user_flag = 0 WHERE user_id = ?", (member_id,))
