@@ -1786,8 +1786,9 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
 
 
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """rmcgirr83/topicdescription: the characters-left counter on the new topic form, the
-    maximum length setting in ACP Post settings, and the error for a description that is too long.
+    """rmcgirr83/topicdescription: the characters-left counters on the new topic form, the
+    description settings in ACP Post settings, the error for a description that is too long,
+    and, on versions with the setting, the error for a missing required description.
 
     Needs a board with forums: run with --seed and seed-forum's
     bin/seed-standard-fixtures.php. The limit is set to 200 for every shot.
@@ -1827,6 +1828,20 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
         show_field_start(p)
     shoot.shot("topicdescription-too-long", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
                selector="#postingbox fieldset.fields1", prepare=post_too_long)
+
+    if not board.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'topicdescription_required'"):
+        return
+    set_config(board, {"topicdescription_required": "1"})
+
+    def post_without_description(p) -> None:
+        p.fill("#subject", "Welcome to the new board")
+        p.fill("#message", "Say hello and tell us a little about yourself.")
+        p.wait_for_timeout(2500)  # phpBB refuses forms submitted too soon after loading
+        p.click("input[name=post]")
+        p.wait_for_selector("#postingbox p.error")
+        show_field_start(p)
+    shoot.shot("topicdescription-required", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
+               selector="#postingbox fieldset.fields1", prepare=post_without_description)
 
 
 SHOTS = {
