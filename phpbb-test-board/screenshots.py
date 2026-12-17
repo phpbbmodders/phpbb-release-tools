@@ -1834,6 +1834,25 @@ def shots_useridviewtopic(board: Board, shoot: Shooter, args: argparse.Namespace
     shoot.shot("useridviewtopic-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
     shoot.shot("useridviewtopic-acp-setting", "adm/index.php?i=acp_board&mode=load&sid={sid}", admin=True,
                selector='fieldset:has(input[name="config[load_userid_viewtopic]"])')
+def shots_menu(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/menu: the menu above the navbar, a sub-menu open, and the collapsed menu on a phone.
+
+    Shown as a guest with the shipped menu, so the entries for group 528 (which need
+    phpbbmodders/groupswitches) stay hidden. The sub-menus open on hover.
+    """
+    def open_downloads(p) -> None:
+        p.hover("ul.bbm-menu > li:has(> a:text-is('Downloads'))")
+        p.locator("ul.bbm-menu > li:has(> a:text-is('Downloads')) > ul").wait_for(state="visible")
+        # A little room below the header so the open sub-menu is not cut off
+        p.add_style_tag(content="#page-header { padding-bottom: 12px; }")
+
+    def open_phone_menu(p) -> None:
+        p.click(".bbm-menu-toggle")
+        p.locator("ul.bbm-menu").wait_for(state="visible")
+    shoot.shot("menu-header", "index.php", selector="#page-header")
+    shoot.shot("menu-submenu", "index.php", selector="#page-header", prepare=open_downloads)
+    shoot.shot("menu-phone", "index.php", phone=True, selector="#page-header")
+    shoot.shot("menu-phone-open", "index.php", phone=True, selector="#page-header", prepare=open_phone_menu)
 
 
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
@@ -1958,6 +1977,7 @@ SHOTS = {
     "phpbbmodders/wiki": shots_wiki,
     "rmcgirr83/nationalflags": shots_nationalflags,
     "phpbbmodders/useridviewtopic": shots_useridviewtopic,
+    "phpbbmodders/menu": shots_menu,
     "rmcgirr83/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
