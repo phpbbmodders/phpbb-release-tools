@@ -54,8 +54,11 @@ A repository without one gets one the next time it is updated or released.
 Every update that changes what a screenshot shows also retakes that
 screenshot in `docs/images/screenshots/`, and adds images for new features,
 in the same change as the dated folder. The dated folder keeps that update's
-images as they were; the main gallery shows the current state. The
-development topic's first post links the main gallery README.
+images as they were; the main gallery shows the current state.
+
+The development topic's first post (the announcement) links only the main
+gallery README. Each dated gallery belongs only to its own update post; do not
+link dated galleries from the announcement.
 
 Exclude `docs/` from extension ZIPs with `export-ignore`.
 
