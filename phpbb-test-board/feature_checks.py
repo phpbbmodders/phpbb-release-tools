@@ -1403,6 +1403,143 @@ def check_contactadmin(b: Board) -> None:
     ok(not changed, "saving the settings changed no other setting" + (f": {changed}" if changed else ""))
 
 
+def check_nationalflags(b: Board) -> None:
+    """phpbbmodders/nationalflags: ACP settings (a forged form is refused), adding a flag by upload,
+    the ACP flag list, renaming a flag to another flag's name (refused), a member choosing a flag in
+    the UCP (a flag that doesn't exist is refused), the index and memberlist lists, the flag pages and
+    preview route, and deleting a flag, which clears it from its members.
+
+    Restores the settings it changes and removes the test flag and member's choice afterwards.
+    """
+    modules = dict(b.sql("SELECT module_mode, module_id FROM phpbb_modules "
+                         "WHERE module_basename LIKE '%nationalflags%' AND module_mode <> ''"))
+    ok({"config", "manage"} <= set(modules), "ACP settings and flag management modules are installed")
+    if not {"config", "manage"} <= set(modules):
+        return
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+
+    def config(name: str) -> str:
+        rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
+        return str(rows[0][0]) if rows else ""
+
+    names = ("flags_num_display", "flags_display_index", "flags_display_to_guests", "allow_flags")
+    start = {name: config(name) for name in names}
+    settings_url = f"{b.base}/adm/index.php?i={modules['config']}&sid={sid}"
+    manage_url = f"{b.base}/adm/index.php?i={modules['manage']}&sid={sid}"
+
+    def save_settings(fields: dict, num: str) -> str:
+        return post_back(admin, f"{b.base}/adm", settings_url, "", {
+            **fields, "flags_num_display": num, "flags_display_index": "1", "flags_display_to_guests": "1",
+            "allow_flags": "1", "submit": "Submit"})
+
+    member = requests.Session()
+    member_name = "flagprobe" + secrets.token_hex(3)
+    member_id = b.add_user(member_name, password := secrets.token_urlsafe(12))
+    flag_name = "Probe flag " + secrets.token_hex(3)
+    try:
+        page = admin.get(settings_url, timeout=20).text
+        ok('name="flags_num_display"' in page, "ACP settings page loads")
+        save_settings({}, "7")
+        ok(config("flags_num_display") == start["flags_num_display"], "a settings form without its token is refused")
+        _, fields = form_fields(page)
+        body = save_settings(fields, "7")
+        ok("National Flags settings changed." in body and config("flags_num_display") == "7",
+           "ACP saves the settings")
+
+        # Add a flag by uploading an image of the size the ACP accepts (32x24)
+        add_url = f"{manage_url}&action=add"
+        page = admin.get(add_url, timeout=20).text
+        uploads = 'name="flag_upload"' in page
+        ok('name="flag_name"' in page, "ACP add-flag form loads" + ("" if uploads else " (uploads unavailable)"))
+        action, fields = form_fields(page, "acp_add_flag")
+        image = (Path(b.root) / "ext/phpbbmodders/nationalflags/flags/us.png").read_bytes()  # a bundled 32x24 flag
+        time.sleep(1.1)
+        url = f"{b.base}/adm/" + action.lstrip("./") if action else add_url
+        data = {**fields, "flag_name": flag_name, "flag_default": "0", "submit": "Submit"}
+        if uploads:
+            body = admin.post(url, data=data, files={"flag_upload": ("probe.png", image, "image/png")}).text
+        else:
+            body = admin.post(url, data={**data, "flag_image": "us.png"}).text
+        added = b.sql("SELECT flag_id, flag_image FROM phpbb_flags WHERE flag_name = ?", (flag_name,))
+        ok("New flag has been added." in body and added, "ACP adds a flag")
+        if not added:
+            return
+        flag_id, flag_image = int(added[0][0]), str(added[0][1])
+        if uploads:
+            ok(re.fullmatch(r"upload/[a-f0-9]{32}\.png", flag_image), "the upload is stored under a generated name")
+            served = admin.get(f"{b.base}/{b.route('flag-image/' + flag_image[7:])}", timeout=20)
+            ok(served.ok and served.headers.get("Content-Type") == "image/png" and served.content == image,
+               "the uploaded image is served by the flag-image route")
+        listing = admin.get(manage_url, timeout=20)
+        ok(listing.ok and "action=edit" in listing.text and "SQL ERROR" not in listing.text,
+           "the ACP flag list loads")
+
+        # Renaming the flag to another flag's name is refused, as adding one is
+        other = b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id <> ? ORDER BY flag_id", (flag_id,))
+        if other:
+            edit_url = f"{manage_url}&flag_id={flag_id}&action=edit"
+            action, fields = form_fields(admin.get(edit_url, timeout=20).text, "acp_add_flag")
+            body = post_back(admin, f"{b.base}/adm", edit_url, action,
+                             {**fields, "flag_name": html.unescape(str(other[0][0])), "submit": "Submit"})
+            ok("A flag with that name already exists" in body
+               and b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id = ?", (flag_id,))[0][0] == flag_name,
+               "renaming a flag to another flag's name is refused")
+
+        # A member chooses the flag; a flag that doesn't exist is refused
+        msid = b.login(member, member_name, password)
+        ucp = f"{b.base}/ucp.php?i=ucp_profile&mode=profile_info&sid={msid}"
+        page = member.get(ucp, timeout=20).text
+        ok('name="user_flag"' in page and f'value="{flag_id}"' in page, "UCP profile lists the new flag")
+        action, fields = form_fields(page, "ucp")
+        post_back(member, b.base, ucp, action, {**fields, "user_flag": "999999", "submit": "Submit"})
+        ok(str(b.sql("SELECT user_flag FROM phpbb_users WHERE user_id = ?", (member_id,))[0][0]) == "0",
+           "a flag that doesn't exist is refused")
+        page = member.get(ucp, timeout=20).text
+        action, fields = form_fields(page, "ucp")
+        post_back(member, b.base, ucp, action, {**fields, "user_flag": str(flag_id), "submit": "Submit"})
+        ok(str(b.sql("SELECT user_flag FROM phpbb_users WHERE user_id = ?", (member_id,))[0][0]) == str(flag_id),
+           "UCP saves the chosen flag")
+        preview = member.get(f"{b.base}/{b.route(f'flag_id/{flag_id}')}", timeout=20)
+        ok(preview.ok and html.unescape(preview.json().get("flag_name", "")) == flag_name,
+           "the flag preview route returns the flag")
+        b.purge_cache()
+
+        guest = requests.Session()
+        index = guest.get(f"{b.base}/index.php", timeout=20).text
+        ok(flag_name in index, "the index lists the most chosen flags")
+        ok(flag_name in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
+           "the memberlist lists the most chosen flags")
+        listing = guest.get(f"{b.base}/{b.route('flags')}", timeout=20)
+        ok(listing.ok and flag_name in listing.text, "the flags page lists the flag")
+        users = guest.get(f"{b.base}/{b.route(f'flags/{flag_id}')}", timeout=20)
+        ok(users.ok and member_name in users.text, "the flag's page lists the member who chose it")
+        ok(guest.get(f"{b.base}/{b.route('flags/999999')}", timeout=20).status_code == 404,
+           "a flag that doesn't exist gives 404")
+
+        # Delete the flag through the confirm box; its member's choice is cleared
+        delete_url = f"{manage_url}&flag_id={flag_id}&action=delete"
+        action, fields = form_fields(admin.get(delete_url, timeout=20).text, "confirm")
+        body = post_back(admin, f"{b.base}/adm", delete_url, action, {**fields, "confirm": "Yes"})
+        ok("Flag has been deleted." in body and not b.sql("SELECT 1 FROM phpbb_flags WHERE flag_id = ?", (flag_id,)),
+           "ACP deletes the flag")
+        ok(str(b.sql("SELECT user_flag FROM phpbb_users WHERE user_id = ?", (member_id,))[0][0]) == "0",
+           "deleting a flag clears it from the member who chose it")
+        if uploads:
+            gone = admin.get(f"{b.base}/{b.route('flag-image/' + flag_image[7:])}", timeout=20)
+            ok(gone.status_code == 404, "the deleted flag's uploaded image is removed")
+        if not b.sql("SELECT 1 FROM phpbb_users WHERE user_flag > 0"):
+            b.purge_cache()
+            ok('id="flags"' not in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
+               "with no flags chosen, the memberlist shows no empty flags box")
+    finally:
+        b.sql("DELETE FROM phpbb_flags WHERE flag_name = ?", (flag_name,))
+        b.sql("UPDATE phpbb_users SET user_flag = 0 WHERE user_id = ?", (member_id,))
+        for name, value in start.items():
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
+
+
 def check_genders(b: Board) -> None:
     """Exercise the reported profile and UCP paths with the stock board style."""
     member = requests.Session()
@@ -2522,6 +2659,7 @@ CHECKS = {
     "phpbbmodders/autodbbackup": check_autodbbackup,
     "phpbbmodders/elonw": check_elonw,
     "phpbbmodders/genders": check_genders,
+    "phpbbmodders/nationalflags": check_nationalflags,
     "rmcgirr83/activity24hours": check_activity24hours,
     "rmcgirr83/topicdescription": check_topicdescription,
     "phpbbmodders/contactadmin": check_contactadmin,
