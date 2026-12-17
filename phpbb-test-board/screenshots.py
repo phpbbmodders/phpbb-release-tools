@@ -1822,6 +1822,18 @@ def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) 
                selector="form#ucp")
     shoot.shot("nationalflags-acp-settings", acp.replace("{mode}", "config"), admin=True, full_page=True)
     shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True)
+def shots_useridviewtopic(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/useridviewtopic: the poster's user ID on a post, and its switch in the ACP Load settings.
+
+    Needs a board with posts: run with --seed and seed-forum's
+    bin/seed-standard-fixtures.php. The setting is on after installing.
+    """
+    _, topic = busiest_forum_and_topic(board)
+    post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
+                     (topic,))[0][0]
+    shoot.shot("useridviewtopic-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
+    shoot.shot("useridviewtopic-acp-setting", "adm/index.php?i=acp_board&mode=load&sid={sid}", admin=True,
+               selector='fieldset:has(input[name="config[load_userid_viewtopic]"])')
 
 
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
@@ -1945,6 +1957,7 @@ SHOTS = {
     "phpbbmodders/topicclaim": shots_topicclaim,
     "phpbbmodders/wiki": shots_wiki,
     "rmcgirr83/nationalflags": shots_nationalflags,
+    "phpbbmodders/useridviewtopic": shots_useridviewtopic,
     "rmcgirr83/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
