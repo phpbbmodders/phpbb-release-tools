@@ -2662,6 +2662,7 @@ CHECKS = {
     "phpbbmodders/nationalflags": check_nationalflags,
     "rmcgirr83/activity24hours": check_activity24hours,
     "rmcgirr83/topicdescription": check_topicdescription,
+    "phpbbmodders/topicdescription": check_topicdescription,
     "phpbbmodders/contactadmin": check_contactadmin,
     "phpbbmodders/useridviewtopic": check_useridviewtopic,
     "phpbbmodders/wiki": check_wiki,
