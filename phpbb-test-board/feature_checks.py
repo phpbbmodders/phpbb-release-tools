@@ -737,6 +737,40 @@ def check_topicdescription(b: Board) -> None:
         b.purge_cache()
 
     check_topicdescription_required(b, admin, sid, forum)
+    check_topicdescription_with_customtitlelength(b, admin, sid, forum)
+
+
+def check_topicdescription_with_customtitlelength(b: Board, admin: requests.Session, sid: str, forum: int) -> None:
+    """With Custom Topic Title Length (vinny/customtitlelength) also enabled: the posting form
+    carries that extension's title limit for the title counter, and a topic with a title longer
+    than phpBB's 120 characters keeps both its title and its description. Restores that
+    extension's settings afterwards.
+    """
+    start = b.sql("SELECT config_name, config_value FROM phpbb_config "
+                  "WHERE config_name IN ('customtitlelength_max_chars', 'customtitlelength_show_counter')")
+    if not start:
+        print("  [skip] Custom Topic Title Length is not enabled")
+        return
+    page_url = f"{b.base}/posting.php?mode=post&f={forum}&sid={sid}"
+    try:
+        b.sql("UPDATE phpbb_config SET config_value = '200' WHERE config_name = 'customtitlelength_max_chars'")
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'customtitlelength_show_counter'")
+        b.purge_cache()
+        form = admin.get(page_url).text
+        ok('data-customtitlelength-max="200"' in form and 'id="topic_title_chars_left_data"' in form,
+           "the form has Custom Topic Title Length's 200 limit for the title counter")
+        action, fields = form_fields(form, "postform")
+        title = "long title probe " + secrets.token_hex(4) + " " + "t" * 130
+        desc = "A description next to a title longer than 120 characters"
+        post_back(admin, b.base, page_url, action, {
+            **fields, "subject": title, "message": "custom title length probe", "topic_desc": desc, "post": "Submit"})
+        row = b.sql("SELECT topic_title, topic_desc FROM phpbb_topics WHERE topic_title = ?", (title,))
+        ok(row and html.unescape(row[0][1]) == desc,
+           f"a {len(title)}-character title is saved whole, with its description")
+    finally:
+        for name, value in start:
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
 
 
 def check_topicdescription_required(b: Board, admin: requests.Session, sid: str, forum: int) -> None:
