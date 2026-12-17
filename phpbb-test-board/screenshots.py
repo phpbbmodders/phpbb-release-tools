@@ -1919,7 +1919,9 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
     """rmcgirr83/topicdescription: descriptions in a forum's topic list and under a topic's
     title, the characters-left counters on the new topic form, the description settings in
     ACP Post settings, the error for a description that is too long, and, on versions with
-    the setting, the error for a missing required description.
+    the setting, the error for a missing required description. Run with
+    --with and a vinny/customtitlelength checkout, it also shows the title
+    counter following that extension's 200-character title limit.
 
     Needs a board with forums: run with --seed and seed-forum's
     bin/seed-standard-fixtures.php. The limit is set to 200 for every shot.
@@ -1993,6 +1995,24 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
         show_field_start(p)
     shoot.shot("topicdescription-too-long", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
                selector="#postingbox fieldset.fields1", prepare=post_too_long)
+
+    # With Custom Topic Title Length (--with a vinny/customtitlelength checkout), set to a 200-character
+    # title limit: the title counter follows that limit, and gives way to that extension's own counter.
+    if board.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'customtitlelength_max_chars'"):
+        long_title = "Welcome to the new board: a longer title than phpBB's usual 120-character limit allows, " \
+                     "now that Custom Topic Title Length is installed"
+
+        def type_long_title(p) -> None:
+            p.fill("#subject", long_title)
+            p.dispatch_event("#subject", "input")
+            show_field_start(p)
+            p.locator("#subject").evaluate("e => { e.blur(); e.setSelectionRange(0, 0); e.scrollLeft = 0; }")
+        for counter, name in (("0", "topicdescription-custom-title-length"),
+                              ("1", "topicdescription-custom-title-length-counter")):
+            set_config(board, {"customtitlelength_max_chars": "200", "customtitlelength_show_counter": counter})
+            board.purge_cache()
+            shoot.shot(name, f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
+                       selector="#postingbox fieldset.fields1", prepare=type_long_title)
 
     if not board.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'topicdescription_required'"):
         return
