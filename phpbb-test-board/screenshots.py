@@ -764,7 +764,7 @@ def shots_stopforumspam(board: Board, shoot: Shooter, args: argparse.Namespace) 
     enable_stopforumspam(board)
     shoot.shot("stopforumspam-acp-settings",
                "adm/index.php?i=-phpbbmodders-stopforumspam-acp-stopforumspam_module&mode=settings&sid={sid}",
-               admin=True)
+               admin=True, full_page=True)
     _, topic = busiest_forum_and_topic(board)
     def highlight_button(p) -> None:
         p.add_style_tag(content="li[id^='sfs'] .button { outline: 3px solid #d31141; outline-offset: 2px; }")
@@ -942,7 +942,7 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
     shoot.shot("sfscompanion-acp-errors", page + "errors", admin=True)
     shoot.shot("sfscompanion-acp-settings", page + "settings", admin=True)
     if board.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'phpbb_sfsc_honeypot_trips'"):
-        shoot.shot("sfscompanion-acp-honeypot", page + "honeypot", admin=True)
+        shoot.shot("sfscompanion-acp-honeypot", page + "honeypot", admin=True, full_page=True)
         shoot.shot("sfscompanion-acp-honeypot-trips", page + "honeypot_trips", admin=True)
     member = board.sql("SELECT user_id FROM phpbb_users WHERE user_type = 0 AND user_id <> 2 "
                        "ORDER BY user_posts DESC, user_id LIMIT 1")
