@@ -1785,6 +1785,45 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
     shoot.shot("transfer-closed-topic", f"viewtopic.php?t={copied_topic}", selector=".post:has(.content a[href*='/db/'])")
 
 
+# Seeded members get these flags (by image file), the busiest topic's posters first, so the index
+# summary and the flag pages have several flags with more than one member.
+NATIONALFLAGS_EXAMPLE_FLAGS = ["us.png", "ca.png", "gb.png", "us.png", "de.png", "fr.png", "ca.png", "us.png"]
+
+
+def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """rmcgirr83/nationalflags: the flags summary on the index, the list of flags, the members of one
+    flag, a flag on a post, the flag choice in the UCP, and the ACP settings and flag list.
+
+    Needs a board with members and posts: run with --seed and seed-forum's
+    bin/seed-standard-fixtures.php. Flags are turned on (allow_flags is off
+    after installing) and every member, the admin included, gets a flag from
+    NATIONALFLAGS_EXAMPLE_FLAGS.
+    """
+    set_config(board, {"allow_flags": "1"})
+    flags = {image: flag_id for flag_id, image in board.sql("SELECT flag_id, flag_image FROM phpbb_flags")}
+    _, topic = busiest_forum_and_topic(board)
+    users = [row[0] for row in board.sql(
+        "SELECT u.user_id FROM phpbb_users u LEFT JOIN phpbb_posts p ON p.poster_id = u.user_id AND p.topic_id = ? "
+        "WHERE u.user_type IN (0, 3) GROUP BY u.user_id ORDER BY MIN(p.post_time) IS NULL, MIN(p.post_time), "
+        "u.user_id", (topic,))]
+    for n, user_id in enumerate(users):
+        image = NATIONALFLAGS_EXAMPLE_FLAGS[n % len(NATIONALFLAGS_EXAMPLE_FLAGS)]
+        board.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = ?", (flags[image], user_id))
+    board.purge_cache()
+    post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
+                     (topic,))[0][0]
+    acp = "adm/index.php?i=-rmcgirr83-nationalflags-acp-nationalflags_module&mode={mode}&sid={sid}"
+
+    shoot.shot("nationalflags-index", "index.php", selector="#flags")
+    shoot.shot("nationalflags-flags-list", "app.php/flags", selector="#page-body")
+    shoot.shot("nationalflags-flag-users", "app.php/flags/US", selector="#page-body")
+    shoot.shot("nationalflags-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
+    shoot.shot("nationalflags-ucp-profile", "ucp.php?i=ucp_profile&mode=profile_info&sid={sid}", admin=True,
+               selector="form#ucp")
+    shoot.shot("nationalflags-acp-settings", acp.replace("{mode}", "config"), admin=True, full_page=True)
+    shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True)
+
+
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """rmcgirr83/topicdescription: descriptions in a forum's topic list and under a topic's
     title, the characters-left counters on the new topic form, the description settings in
@@ -1905,6 +1944,7 @@ SHOTS = {
     "phpbbmodders/titaniatopictransfer": shots_titaniatopictransfer,
     "phpbbmodders/topicclaim": shots_topicclaim,
     "phpbbmodders/wiki": shots_wiki,
+    "rmcgirr83/nationalflags": shots_nationalflags,
     "rmcgirr83/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
