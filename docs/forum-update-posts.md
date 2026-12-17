@@ -11,8 +11,8 @@ For every update post that includes screenshots, create
 update being prepared, rather than moving images from earlier updates.
 
 Include only the two or three screenshots needed to show the recent changes.
-Keep full-resolution originals; use clear, descriptive filenames. Refreshing
-the complete documentation gallery is a separate task.
+Keep full-resolution originals; use clear, descriptive filenames. The main
+gallery is refreshed in the same change; see below.
 
 Every dated folder must contain its own `README.md`, prepared in the same
 change as the images and BBCode draft. The README must have:
@@ -37,6 +37,27 @@ A short caption describing the change shown here.
 
 Calculate the height from the actual image dimensions; the example's height
 is not a fixed value for other images.
+
+## Main screenshot gallery
+
+Every extension repository has a main screenshot gallery that shows the
+extension as it is now, alongside the dated update folders:
+
+- Full-size images in `docs/images/screenshots/`, taken with
+  `phpbb-test-board/screenshots.py`.
+- `docs/images/screenshots/README.md` with a caption and a linked 640-pixel
+  `<img>` thumbnail for every image, in the same format as a dated folder.
+- Three or four of those images as linked thumbnails in the main `README.md`,
+  with a link to the gallery README.
+
+A repository without one gets one the next time it is updated or released.
+Every update that changes what a screenshot shows also retakes that
+screenshot in `docs/images/screenshots/`, and adds images for new features,
+in the same change as the dated folder. The dated folder keeps that update's
+images as they were; the main gallery shows the current state. The
+development topic's first post links the main gallery README.
+
+Exclude `docs/` from extension ZIPs with `export-ignore`.
 
 ## Link the BBCode post to the dated gallery
 
