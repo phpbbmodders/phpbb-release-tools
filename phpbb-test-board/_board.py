@@ -15,7 +15,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 import requests
 
@@ -88,15 +88,18 @@ class Board:
 
     # -- extensions --------------------------------------------------------
 
-    def install_ext(self, repo: Path, ref: str, needed: Sequence[tuple] = ()) -> tuple:
+    def install_ext(self, repo: Path, ref: str, needed: Sequence[tuple] = (),
+                    before_enable: Callable = None) -> tuple:
         """Copy an extension from git into a clean board and enable it.
 
         needed lists (repo, ref) pairs of other extensions to copy and enable
         first, in order, for an extension that requires them. Returns
         (extension name, installed path, output of the enable command); when
         a needed extension fails to enable, the output says which one and the
-        extension itself is not enabled. The caller decides what a failed
-        enable means.
+        extension itself is not enabled. before_enable(board), when given, runs
+        after the reset and just before the extension is enabled, for settings
+        its ext.php checks before it can be enabled. The caller decides what a
+        failed enable means.
         """
         self.reset()
         self.installed = []
@@ -108,6 +111,8 @@ class Board:
                 name = ext_name(repo, ref)
                 return name, self.root / "ext" / name, f"needed extension {dep} could not be enabled: {out.strip()}"
         ext, target = self._copy_ext(repo, ref)
+        if before_enable:
+            before_enable(self)
         out = self.cli("extension:enable", ext)
         self.purge_cache()
         return ext, target, out

@@ -84,7 +84,8 @@ class Shooter:
         """
         if admin:
             url = url.replace("{sid}", self.admin_sid())
-        options = {"viewport": PHONE if phone else DESKTOP, "locale": "en-GB",
+        # UTC, so pages that guess the timezone in the browser don't show this machine's own
+        options = {"viewport": PHONE if phone else DESKTOP, "locale": "en-GB", "timezone_id": "UTC",
                    "device_scale_factor": 1, "is_mobile": phone, "has_touch": phone}
         if admin:
             options["user_agent"] = self._admin_agent
@@ -1785,6 +1786,135 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
     shoot.shot("transfer-closed-topic", f"viewtopic.php?t={copied_topic}", selector=".post:has(.content a[href*='/db/'])")
 
 
+# Seeded members get these flags (by image file), the busiest topic's posters first, so the index
+# summary and the flag pages have several flags with more than one member.
+NATIONALFLAGS_EXAMPLE_FLAGS = ["us.png", "ca.png", "gb.png", "us.png", "de.png", "fr.png", "ca.png", "us.png"]
+
+
+def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """rmcgirr83/nationalflags: the flags summary on the index, the list of flags, the members of one
+    flag, a flag on a post, the flag choice in the UCP, and the ACP settings and flag list.
+
+    Needs a board with members and posts: run with --seed and seed-forum's
+    bin/seed-standard-fixtures.php. Flags are turned on (allow_flags is off
+    after installing) and every member, the admin included, gets a flag from
+    NATIONALFLAGS_EXAMPLE_FLAGS.
+    """
+    set_config(board, {"allow_flags": "1"})
+    flags = {image: flag_id for flag_id, image in board.sql("SELECT flag_id, flag_image FROM phpbb_flags")}
+    _, topic = busiest_forum_and_topic(board)
+    users = [row[0] for row in board.sql(
+        "SELECT u.user_id FROM phpbb_users u LEFT JOIN phpbb_posts p ON p.poster_id = u.user_id AND p.topic_id = ? "
+        "WHERE u.user_type IN (0, 3) GROUP BY u.user_id ORDER BY MIN(p.post_time) IS NULL, MIN(p.post_time), "
+        "u.user_id", (topic,))]
+    for n, user_id in enumerate(users):
+        image = NATIONALFLAGS_EXAMPLE_FLAGS[n % len(NATIONALFLAGS_EXAMPLE_FLAGS)]
+        board.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = ?", (flags[image], user_id))
+    board.purge_cache()
+    post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
+                     (topic,))[0][0]
+    acp = "adm/index.php?i=-rmcgirr83-nationalflags-acp-nationalflags_module&mode={mode}&sid={sid}"
+
+    shoot.shot("nationalflags-index", "index.php", selector="#flags")
+    shoot.shot("nationalflags-flags-list", "app.php/flags", selector="#page-body")
+    shoot.shot("nationalflags-flag-users", "app.php/flags/US", selector="#page-body")
+    shoot.shot("nationalflags-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
+    shoot.shot("nationalflags-ucp-profile", "ucp.php?i=ucp_profile&mode=profile_info&sid={sid}", admin=True,
+               selector="form#ucp")
+    shoot.shot("nationalflags-acp-settings", acp.replace("{mode}", "config"), admin=True, full_page=True)
+    shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True)
+def shots_useridviewtopic(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/useridviewtopic: the poster's user ID on a post, and its switch in the ACP Load settings.
+
+    Needs a board with posts: run with --seed and seed-forum's
+    bin/seed-standard-fixtures.php. The setting is on after installing.
+    """
+    _, topic = busiest_forum_and_topic(board)
+    post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
+                     (topic,))[0][0]
+    shoot.shot("useridviewtopic-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
+    shoot.shot("useridviewtopic-acp-setting", "adm/index.php?i=acp_board&mode=load&sid={sid}", admin=True,
+               selector='fieldset:has(input[name="config[load_userid_viewtopic]"])')
+def shots_menu(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/menu: the menu above the navbar, a sub-menu open, and the collapsed menu on a phone.
+
+    Shown as a guest with the shipped menu, so the entries for group 528 (which need
+    phpbbmodders/groupswitches) stay hidden. The sub-menus open on hover.
+    """
+    def open_downloads(p) -> None:
+        p.hover("ul.bbm-menu > li:has(> a:text-is('Downloads'))")
+        p.locator("ul.bbm-menu > li:has(> a:text-is('Downloads')) > ul").wait_for(state="visible")
+        # A little room below the header so the open sub-menu is not cut off
+        p.add_style_tag(content="#page-header { padding-bottom: 12px; }")
+
+    def open_phone_menu(p) -> None:
+        p.click(".bbm-menu-toggle")
+        p.locator("ul.bbm-menu").wait_for(state="visible")
+    shoot.shot("menu-header", "index.php", selector="#page-header")
+    shoot.shot("menu-submenu", "index.php", selector="#page-header", prepare=open_downloads)
+    shoot.shot("menu-phone", "index.php", phone=True, selector="#page-header")
+    shoot.shot("menu-phone-open", "index.php", phone=True, selector="#page-header", prepare=open_phone_menu)
+# Questions and two pending applicants for the Registration Applications screenshots. All names,
+# addresses and answers are made up.
+REGISTRATIONAPPLICATIONS_QUESTIONS = [
+    ("How did you find this board?", 1, 10, 500),
+    ("What would you like to talk about here?", 1, 20, 1000),
+    ("Anything else the staff should know?", 0, 0, 500),
+]
+REGISTRATIONAPPLICATIONS_APPLICANTS = [
+    ("new_member_sam", "sam@example.com", 7200,
+     ["A friend recommended it after I asked about phpBB styles.",
+      "Mostly styling and small template changes for my club's forum.", ""]),
+    ("river_lee", "river@example.org", 1800,
+     ["Search results for extension support.",
+      "I maintain a small board and want help with permissions.", "I may post from two time zones."]),
+]
+
+
+def shots_registrationapplications(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/registrationapplications: the questions on the registration form, the Applications
+    link and queue, the confirmation before approving, and the ACP settings.
+
+    The extension can only be enabled with account activation set to By admin
+    and board email on, so BEFORE_ENABLE sets both. REGISTRATIONAPPLICATIONS_QUESTIONS are added and
+    REGISTRATIONAPPLICATIONS_APPLICANTS are inactive accounts with pending
+    applications. Nothing is approved, denied or sent.
+    """
+    for order, (label, required, low, high) in enumerate(REGISTRATIONAPPLICATIONS_QUESTIONS, 1):
+        board.sql("INSERT INTO phpbb_ra_questions (question_label, question_required, min_chars, max_chars, "
+                  "question_order, question_enabled) VALUES (?, ?, ?, ?, ?, 1)", (label, required, low, high, order))
+    for username, email, age, answers in REGISTRATIONAPPLICATIONS_APPLICANTS:
+        user_id = int(board.php(
+            "$id = user_add(['username' => " + php_string(username) + ", 'user_password' => '', "
+            "'user_email' => " + php_string(email) + ", 'group_id' => 2, 'user_type' => USER_INACTIVE, "
+            "'user_inactive_reason' => INACTIVE_REGISTER, 'user_inactive_time' => time(), 'user_lang' => 'en', "
+            "'user_regdate' => time() - " + str(age) + "]); echo $id;", check=True).strip().splitlines()[-1])
+        snapshot = [{"label": q[0], "answer": a} for q, a in zip(REGISTRATIONAPPLICATIONS_QUESTIONS, answers)]
+        board.sql("INSERT INTO phpbb_ra_applications (user_id, answers, submitted_at, status, reviewed_at, "
+                  "reviewer_id) VALUES (?, ?, strftime('%s', 'now') - ?, 'pending', 0, 0)",
+                  (user_id, json.dumps(snapshot), age))
+    board.purge_cache()
+    queue = "app.php/registration-applications?sid={sid}"
+
+    def agree(p) -> None:
+        p.click("input[name=agreed]")
+        p.locator("#ra_answer_1").wait_for()
+
+    def ask_to_approve(p) -> None:
+        p.wait_for_timeout(1500)  # phpBB rejects a form sent too soon after it loaded
+        p.locator("button[value=approve]").first.click()
+        p.locator("button[name=confirm]").wait_for()
+    shoot.shot("registrationapplications-register", "ucp.php?mode=register", selector="#register",
+               prepare=agree)
+    shoot.shot("registrationapplications-navbar", "index.php?sid={sid}", admin=True, selector=".navbar")
+    shoot.shot("registrationapplications-queue", queue, admin=True, selector="#page-body")
+    shoot.shot("registrationapplications-confirm", queue, admin=True, selector="#page-body",
+               prepare=ask_to_approve)
+    shoot.shot("registrationapplications-acp-settings",
+               "adm/index.php?i=-phpbbmodders-registrationapplications-acp-main_module&mode=settings&sid={sid}",
+               admin=True, full_page=True)
+
+
 def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """rmcgirr83/topicdescription: descriptions in a forum's topic list and under a topic's
     title, the characters-left counters on the new topic form, the description settings in
@@ -1879,6 +2009,13 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
                selector="#postingbox fieldset.fields1", prepare=post_without_description)
 
 
+# Settings some extensions check in ext.php before they can be enabled, keyed like SHOTS and applied
+# to the freshly reset board just before the enable.
+BEFORE_ENABLE = {
+    "phpbbmodders/registrationapplications":
+        lambda board: set_config(board, {"require_activation": "2", "email_enable": "1"}),
+}
+
 SHOTS = {
     "phpbbmodders/translationhelper": shots_translationhelper,
     "phpbbmodders/prunenotifications": shots_prunenotifications,
@@ -1905,6 +2042,10 @@ SHOTS = {
     "phpbbmodders/titaniatopictransfer": shots_titaniatopictransfer,
     "phpbbmodders/topicclaim": shots_topicclaim,
     "phpbbmodders/wiki": shots_wiki,
+    "rmcgirr83/nationalflags": shots_nationalflags,
+    "phpbbmodders/useridviewtopic": shots_useridviewtopic,
+    "phpbbmodders/menu": shots_menu,
+    "phpbbmodders/registrationapplications": shots_registrationapplications,
     "rmcgirr83/topicdescription": shots_topicdescription,
     "ProMinoDeux": shots_prominodeux,
 }
@@ -1986,7 +2127,7 @@ def main() -> int:
         for package in required_packages(repo, ref):
             if package not in {ext_name(r, dep_ref) for r, dep_ref in needed}:
                 print(f"  [note] {repo.name} requires {package}; if it is a phpBB extension, add --with PATH")
-        ext, target, out = board.install_ext(repo, ref, needed)
+        ext, target, out = board.install_ext(repo, ref, needed, before_enable=BEFORE_ENABLE.get(name))
     print(f"== {ext} ({repo.name} @ {ref}) -> {out_dir}")
     try:
         if "Successfully" not in out:
