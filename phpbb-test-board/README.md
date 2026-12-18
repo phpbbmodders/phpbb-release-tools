@@ -12,6 +12,7 @@ They build a board on SQLite and run an extension on it with PHP error logging o
 - Python 3 with `venv`
 - ImageMagick's `convert`, for the reassignthumbs feature check
 - Docker, for `php-lint.sh` and `enable-on-php.sh`
+- Orca, Xvfb and D-Bus (`orca`, `xvfb` and `dbus` packages), for `page_orca.py`
 
 The Python scripts create their own virtualenv (`.venv` in this folder) on first run and install `requirements.txt` into it; nothing needs installing or activating by hand. `screenshots.py` also downloads Playwright's Chromium on its first run.
 
@@ -256,6 +257,23 @@ phpbb-test-board/page_a11y.py -s ~/repos/seeded-board/adduser-33 -p 8120 -a -k \
 With `-k`/`--keys` it also presses Tab through the page's main content and lists every stop with its accessible name; a stop whose look does not change on focus (no outline, shadow, border, background or text change) fails. axe "incomplete" results are listed for review by hand and do not fail the run.
 
 The pinned axe-core release is downloaded from the npm registry on first use, checked against its published sha512 hash, and kept in `~/.cache/phpbb-release-tools/`. `-s` takes a seed-forum board; `-b` a board from `setup-board.sh`. Violations in phpBB's own layout (ACP footer contrast, the phone menu) show up on every page; judge an extension by the elements it adds. An automated scan does not replace testing with a screen reader. The exit status is 1 if there is any violation.
+
+### `page_orca.py`: what the Orca screen reader says on a running board
+
+```bash
+phpbb-test-board/page_orca.py -s path/to/seeded-board -p PORT [-a] [-f SELECTOR] [-t N] [-y TEXT] [-e PHRASE]... 'LABEL=URL' [more pages...]
+```
+
+Runs the installed [Orca](https://orca.gnome.org/) screen reader and Chromium in a private virtual display and D-Bus session, so neither touches your desktop, your own screen reader or its settings. Orca runs with its audio off and writes everything it would say to its debug log. On each page the script focuses `-f`/`--focus`, presses Tab `-t`/`--tabs` times, types `-y`/`--type`, then presses Tab once more so Orca writes anything it still holds (often a live-region update). It prints what Orca said after each step. Every `-e`/`--expect` phrase must appear in what Orca said on each page, or the run fails:
+
+```bash
+phpbb-test-board/page_orca.py -s ~/repos/seeded-board/td-33 -p 8130 -a -f '#subject' -t 1 -y 'Tom & Jerry' \
+  -e 'Topic description: entry' -e 'Characters left' 'New topic=posting.php?mode=post&f=2&sid={sid}'
+```
+
+Before the pages it checks a small control page, and stops if Orca doesn't name its field, so a broken setup isn't mistaken for a silent page. It turns off Orca's "read page upon load", whose read-through would move focus away from the steps. `-l`/`--log` keeps Orca's full debug log; otherwise it is deleted, since it can hold board and member text.
+
+It needs the `orca`, `xvfb` and `dbus` packages (`sudo apt install dbus orca xvfb` on Debian or Ubuntu). It was written against Orca 50; `_orca_runner.py` also handles the older Orca launcher. This is generated speech with the audio off, not a listening test, and it covers Orca on Linux only, not NVDA, JAWS or VoiceOver. The exit status is 1 if a phrase is missing, the control page or a page fails, or PHP logs an error.
 
 ## Extensions that need another extension
 
