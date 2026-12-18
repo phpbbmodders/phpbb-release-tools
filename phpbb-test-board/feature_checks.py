@@ -2507,7 +2507,8 @@ def check_ageverification(b: Board) -> None:
     again when the age is raised, skips members with an old enough birthday when set, makes guests log in when
     login is required, asks in a forum and the forums below it and keeps that forum out of search, feeds and
     attachment links, remembers a "too young" answer, turns away members whose birthday is too young, marks its
-    pages noindex, never redirects off the board, saves its ACP settings, and asks everyone again on request."""
+    pages noindex, never redirects off the board, saves its ACP settings (an empty text too, without a warning), and asks everyone
+    again on request."""
     gate_path = b.route("ageverification")
 
     def set_config(name: str, value: object) -> None:
@@ -2725,6 +2726,15 @@ def check_ageverification(b: Board) -> None:
     ok("minimum age must be" in error and b.sql("SELECT config_value FROM phpbb_config WHERE config_name = "
                                                  "'ageverification_min_age'")[0][0] == "19",
        "the ACP refuses a minimum age of 0")
+    # An empty text reaches phpBB's message parser with no characters, whose
+    # "too few characters" string lives in the posting language file
+    action, fields = form_fields(admin.get(page_url).text, "acp_ageverification")
+    page = post_back(admin, f"{b.base}/adm", page_url, action, {**data, "ageverification_text": ""})
+    stored = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'ageverification_text'")
+    ok("TOO_FEW_CHARS" not in page and "PHP Warning" not in page and stored and stored[0][0] == "",
+       "the ACP saves an empty text without a warning")
+    action, fields = form_fields(admin.get(page_url).text, "acp_ageverification")
+    post_back(admin, f"{b.base}/adm", page_url, action, data)
     forum_page = admin.get(f"{b.base}/adm/index.php?i=acp_forums&mode=manage&action=edit&f={forum_id}&sid={sid}").text
     ok('id="forum_ageverification"' in forum_page, "Manage forums shows the forum's age gate setting")
 
