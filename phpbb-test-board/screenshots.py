@@ -976,6 +976,58 @@ def set_config(board: Board, settings: dict) -> None:
     board.purge_cache()
 
 
+# Years of membership given to the busiest topic's first posters, one per colour tier
+ANNUALSTAR_EXAMPLE_YEARS = (23, 12, 7, 2)
+
+
+def shots_annualstar(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/annualstar: the star in posts and on a profile, in both display styles, and the ACP page.
+
+    Use --seed with seed-forum's bin/seed-standard-fixtures.php for a topic
+    with replies. The busiest topic's first posters get the registration dates
+    in ANNUALSTAR_EXAMPLE_YEARS, so the posts show every colour tier. Shots:
+    the single numbered star (the default), one star per year with no limit,
+    the same with a limit of 10 ("+13" on the 23-year member), a profile, and
+    the ACP settings.
+    """
+    _, topic = busiest_forum_and_topic(board)
+    posters = [row[0] for row in board.sql(
+        "SELECT poster_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id", (topic,))]
+    posters = list(dict.fromkeys(posters))[:len(ANNUALSTAR_EXAMPLE_YEARS)]
+    now = int(time.time())
+    for user_id, years in zip(posters, ANNUALSTAR_EXAMPLE_YEARS):
+        board.sql("UPDATE phpbb_users SET user_regdate = ? WHERE user_id = ?",
+                  (now - years * 31536000 - 30 * 86400, user_id))
+    first_posts = []
+    for user_id in posters:
+        first_posts += [row[0] for row in board.sql(
+            "SELECT post_id FROM phpbb_posts WHERE topic_id = ? AND poster_id = ? ORDER BY post_time, post_id LIMIT 1",
+            (topic, user_id))]
+    module = board.sql("SELECT module_basename FROM phpbb_modules WHERE module_basename LIKE '%annualstar%' "
+                       "AND module_mode = 'settings'")[0][0]
+    acp = "adm/index.php?i=" + module.replace("\\", "-") + "&mode=settings&sid={sid}"
+
+    def profiles_only(p) -> None:
+        # Side by side: just each poster's profile column from their first post
+        keep = ", ".join(f"#p{post}" for post in first_posts)
+        p.add_style_tag(content=f"#page-body > .post:not({keep}) {{ display: none; }}"
+                                "#page-body > .post .postbody { display: none; }"
+                                "#page-body > .post { display: inline-block; width: 22%; vertical-align: top; }"
+                                "#page-body > .post .postprofile { width: 100%; border: 0; }")
+
+    set_config(board, {"annualstar_display_mode": "0", "annualstar_max_stars": "0"})
+    shoot.shot("annualstar-single", f"viewtopic.php?t={topic}", selector="#page-body", prepare=profiles_only)
+    shoot.shot("annualstar-profile", f"memberlist.php?mode=viewprofile&u={posters[0]}&sid={{sid}}", admin=True,
+               selector="#viewprofile")
+    set_config(board, {"annualstar_display_mode": "1"})
+    shoot.shot("annualstar-per-year", f"viewtopic.php?t={topic}", selector="#page-body", prepare=profiles_only)
+    set_config(board, {"annualstar_max_stars": "10"})
+    shoot.shot("annualstar-per-year-limit", f"viewtopic.php?t={topic}", selector="#page-body",
+               prepare=profiles_only)
+    shoot.shot("annualstar-acp-settings", acp, admin=True, selector="#main")
+    set_config(board, {"annualstar_display_mode": "0", "annualstar_max_stars": "0"})
+
+
 def shots_contactadmin(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/contactadmin: the contact form and its ACP settings.
 
@@ -2053,6 +2105,7 @@ BEFORE_ENABLE = {
 }
 
 SHOTS = {
+    "phpbbmodders/annualstar": shots_annualstar,
     "phpbbmodders/translationhelper": shots_translationhelper,
     "phpbbmodders/prunenotifications": shots_prunenotifications,
     "phpbbmodders/seenotes": shots_seenotes,
