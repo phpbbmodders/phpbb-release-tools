@@ -91,6 +91,15 @@ check "page_a11y.py with a page lacking LABEL= exits 2" exits_with 2 "$tools/pag
 check "page_a11y.py with a missing seed-forum board exits 1" \
   exits_with 1 "$tools/page_a11y.py" -s "$tmp/no-board" "Index=index.php"
 
+# page_orca.py: arguments and the board are checked before Orca or a private session starts
+check "page_orca.py --help exits 0" exits_with 0 "$tools/page_orca.py" --help
+check "page_orca.py --help describes --expect" output_has "--expect" "$tools/page_orca.py" --help
+check "page_orca.py without arguments exits 2" exits_with 2 "$tools/page_orca.py"
+check "page_orca.py with a page lacking LABEL= exits 2" exits_with 2 "$tools/page_orca.py" index.php
+check "page_orca.py with a negative --tabs exits 2" exits_with 2 "$tools/page_orca.py" -t -1 "Index=index.php"
+check "page_orca.py with a missing seed-forum board exits 1" \
+  exits_with 1 "$tools/page_orca.py" -s "$tmp/no-board" "Index=index.php"
+
 # acp_extension.py: arguments are checked before any board is contacted
 check "acp_extension.py --help exits 0" exits_with 0 "$tools/acp_extension.py" --help
 check "acp_extension.py --help describes --url" output_has "--url" "$tools/acp_extension.py" --help
