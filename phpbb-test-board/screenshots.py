@@ -1925,7 +1925,8 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
     """Topic Description: descriptions in a forum's topic list and under a topic's
     title, the characters-left counters on the new topic form, the description settings in
     ACP Post settings, the error for a description that is too long, and, on versions with
-    the setting, the error for a missing required description. Run with
+    the setting, the error for a missing required description, and a description
+    with an ampersand and a linked web address in the topic and topic list. Run with
     --with and a vinny/customtitlelength checkout, it also shows the title
     counter following that extension's 200-character title limit.
 
@@ -1971,6 +1972,15 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
             box.append(title, description);
         }""")
     shoot.shot("topicdescription-topic", f"viewtopic.php?t={topic}", selector="#shot-title", prepare=wrap_title)
+
+    # A description with an ampersand and a web address: shown once escaped, with the address linked
+    board.sql("UPDATE phpbb_topics SET topic_desc = ? WHERE topic_id = ?",
+              ("Questions &amp; answers for new members, with more help at www.phpbb.com", topic))
+    board.purge_cache()
+    shoot.shot("topicdescription-link-topic", f"viewtopic.php?t={topic}", selector="#shot-title",
+               prepare=wrap_title)
+    shoot.shot("topicdescription-link-list", f"viewforum.php?f={forum}",
+               selector=".forumbg:not(.announcement) ul.topiclist.topics")
     description = "A short summary of what this topic is about, shown under its title in topic lists"
     editor_hidden = "#postingbox fieldset.fields1 > *:not(dl):not(.error) { display: none; }"
 
