@@ -722,6 +722,19 @@ def check_topicdescription(b: Board) -> None:
         row = b.sql("SELECT topic_desc FROM phpbb_topics WHERE topic_title = ?", (title,))
         ok(row and html.unescape(row[0][0]) == desc, "a 200-character description is saved whole")
 
+        # Shown escaped once, as typed, with its web address linked: the stored
+        # text is already escaped, so escaping it again showed "&amp;" to readers
+        title, _ = post('Tom & Jerry <b>"bold"</b> see www.example.com')
+        row = b.sql("SELECT topic_id FROM phpbb_topics WHERE topic_title = ?", (title,))
+        if row:
+            for label, url in (("topic list", f"viewforum.php?f={forum}"), ("topic page", f"viewtopic.php?t={row[0][0]}")):
+                body = requests.get(f"{b.base}/{url}").text
+                ok("Tom &amp; Jerry &lt;b&gt;" in body and "&amp;amp;" not in body
+                   and re.search(r'<a [^>]*href="http://www\.example\.com"[^>]*>www\.example\.com</a>', body),
+                   f"the {label} shows the description as typed, escaped once, with its address linked")
+        else:
+            ok(False, "a description with HTML characters is posted")
+
         title, answer = post("x" * 201)
         ok("The topic description is 201 characters long. The maximum allowed is 200." in answer
            and not b.sql("SELECT 1 FROM phpbb_topics WHERE topic_title = ?", (title,)),
