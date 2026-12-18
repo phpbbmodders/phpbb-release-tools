@@ -67,6 +67,90 @@ def post_back(session: requests.Session, base_url: str, page_url: str, action: s
 
 # -- checks, one per extension ---------------------------------------------
 
+def check_annualstar(b: Board) -> None:
+    """phpbbmodders/annualstar: the single star with the number of years, the ACP settings page (a forged
+    form is refused), one star per year with no limit and with a limit ("+N"), and no star for a member
+    registered less than a year ago, in a post and on the profile.
+
+    Restores the settings and the poster's registration date afterwards.
+    """
+    modules = dict(b.sql("SELECT module_mode, module_id FROM phpbb_modules "
+                         "WHERE module_basename LIKE '%annualstar%' AND module_mode <> ''"))
+    ok("settings" in modules, "ACP settings module is installed")
+    if "settings" not in modules:
+        return
+
+    def config(name: str) -> str:
+        rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
+        return str(rows[0][0]) if rows else ""
+
+    poster, topic = b.sql("SELECT poster_id, topic_id FROM phpbb_posts WHERE post_id = 1")[0]
+    regdate = b.sql("SELECT user_regdate FROM phpbb_users WHERE user_id = ?", (poster,))[0][0]
+    start = {name: config(name) for name in ("annualstar_display_mode", "annualstar_max_stars")}
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    settings_url = f"{b.base}/adm/index.php?i={modules['settings']}&sid={sid}"
+    topic_url = f"{b.base}/viewtopic.php?t={topic}"
+    profile_url = f"{b.base}/memberlist.php?mode=viewprofile&u={poster}"
+
+    def stars(page: str) -> int:
+        return page.count('class="fa fa-star annualstar-icon"')
+
+    def save(fields: dict, mode: str, limit: str) -> str:
+        return post_back(admin, f"{b.base}/adm", settings_url, "", {
+            **fields, "annualstar_display_mode": mode, "annualstar_max_stars": limit, "submit": "Submit"})
+
+    try:
+        # 23 years and a few days ago, so the poster is in the 20-year colour tier
+        b.sql("UPDATE phpbb_users SET user_regdate = ? WHERE user_id = ?",
+              (int(time.time()) - 23 * 31536000 - 5 * 86400, poster))
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name IN "
+              "('annualstar_display_mode', 'annualstar_max_stars')")
+        b.purge_cache()
+
+        page = admin.get(topic_url, timeout=20).text
+        ok('annualstar-number" aria-hidden="true">23<' in page and "annualstar-tier-20" in page,
+           "a post shows one star with 23 in it, in the 20-year colour")
+        ok('<span class="sr-only">23 years of membership</span>' in page,
+           "screen readers get \"23 years of membership\"")
+        page = admin.get(profile_url, timeout=20).text
+        ok("Years of membership" in page and 'annualstar-number" aria-hidden="true">23<' in page,
+           "the profile shows the star")
+
+        page = admin.get(settings_url, timeout=20).text
+        ok('name="annualstar_max_stars"' in page, "ACP settings page loads")
+        save({}, "1", "0")
+        ok(config("annualstar_display_mode") == "0", "a settings form without its token is refused")
+
+        _, fields = form_fields(page, "acp_annualstar")
+        body = save(fields, "1", "0")
+        ok("Annual Star settings saved." in body and config("annualstar_display_mode") == "1",
+           "ACP saves one star per year")
+        page = admin.get(topic_url, timeout=20).text
+        ok(stars(page) == 23 and "annualstar-more" not in page, "with no limit, a post shows 23 stars")
+        ok(stars(admin.get(profile_url, timeout=20).text) == 23, "with no limit, the profile shows 23 stars")
+
+        _, fields = form_fields(admin.get(settings_url, timeout=20).text, "acp_annualstar")
+        save(fields, "1", "10")
+        page = admin.get(topic_url, timeout=20).text
+        ok(config("annualstar_max_stars") == "10" and stars(page) == 10
+           and '<span class="annualstar-more">+13</span>' in page,
+           "with a limit of 10, a post shows 10 stars and +13")
+
+        _, fields = form_fields(admin.get(settings_url, timeout=20).text, "acp_annualstar")
+        save(fields, "1", "-5")
+        ok(config("annualstar_max_stars") == "0", "a negative limit is saved as no limit")
+
+        b.sql("UPDATE phpbb_users SET user_regdate = ? WHERE user_id = ?", (int(time.time()) - 300 * 86400, poster))
+        page = admin.get(topic_url, timeout=20).text
+        ok("annualstar" not in page.split("annualstar.css")[-1], "no star for a member of under a year")
+    finally:
+        b.sql("UPDATE phpbb_users SET user_regdate = ? WHERE user_id = ?", (regdate, poster))
+        for name, value in start.items():
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
+
+
 def check_useridviewtopic(b: Board) -> None:
     body = requests.get(f"{b.base}/viewtopic.php?t=1").text
     ok(re.search(r"User ID:\s*</strong>\s*2\b", body), "on by default: poster's user ID shown under their rank")
@@ -2660,6 +2744,7 @@ def check_ageverification(b: Board) -> None:
 
 
 CHECKS = {
+    "phpbbmodders/annualstar": check_annualstar,
     "phpbbmodders/ageverification": check_ageverification,
     "phpbbmodders/knowledgebase": check_knowledgebase,
     "phpbbmodders/translationhelper": check_translationhelper,

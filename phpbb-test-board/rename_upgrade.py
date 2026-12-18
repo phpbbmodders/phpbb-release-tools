@@ -13,7 +13,7 @@ copy of the board (created by setup-board.sh), the way an admin upgrades:
    one is still enabled.
 3. Disable the old version, enable the new one, delete the old files.
 4. Check the database: migration history renamed and not re-run, other
-   migrations' dependencies renamed, ACP modules moved, no duplicates, the
+   migrations' dependencies renamed, ACP modules moved, none installed twice, the
    old extension's record gone, the old version's settings kept, and nothing
    left under the old name (notification types, settings named after it).
 5. Serve the board and load the board index, a topic and the extension's
@@ -85,7 +85,14 @@ def check_database(board: Board, old: str, new: str, before: dict) -> None:
     modules = board.sql("SELECT module_basename, module_auth FROM phpbb_modules")
     stale = [m for m in modules if old_ns in m[0].lstrip("\\") or f"ext_{old}" in m[1]]
     ok(not stale, f"ACP modules moved to {new}" + (f": {stale[:3]} still old" if stale else ""))
-    ok(len(modules) == before["module_count"], f"no duplicate ACP modules ({before['module_count']} -> {len(modules)})")
+    # The new version may add modules of its own; a module twice under the same
+    # class, parent, name and mode means the old ones were installed again
+    keys = [tuple(row) for row in board.sql(
+        "SELECT module_class, parent_id, module_basename, module_mode, module_langname FROM phpbb_modules")]
+    dupes = sorted({k for k in keys if keys.count(k) > 1})
+    ok(not dupes, "no duplicate ACP modules" + (f": {dupes[:3]}" if dupes else ""))
+    if len(modules) != before["module_count"]:
+        print(f"  [note] the new version added {len(modules) - before['module_count']} ACP modules")
 
     exts = dict(board.sql("SELECT ext_name, ext_active FROM phpbb_ext"))
     ok(old not in exts, f"old extension record removed")
@@ -121,8 +128,8 @@ def check_pages(board: Board, new: str, old_module_count: int) -> None:
     module_ids = [mid for mid, basename in board.sql(
         "SELECT module_id, module_basename FROM phpbb_modules WHERE module_mode <> ''")
         if basename.lstrip("\\").startswith(new_ns)]
-    ok(len(module_ids) == old_module_count,
-       f"{len(module_ids)} of the old version's {old_module_count} ACP pages found under {new}")
+    ok(len(module_ids) >= old_module_count,
+       f"the old version's {old_module_count} ACP pages found under {new} ({len(module_ids)} in all)")
     for mid in module_ids:
         r = session.get(f"{board.base}/adm/index.php?sid={sid}&i={mid}", timeout=30)
         ok(r.status_code == 200 and "General Error" not in r.text and "Fatal" not in r.text,
@@ -199,7 +206,11 @@ def main() -> int:
                            if k not in config_before},
             "marker": marker,
         }
-        ok(before["old_migrations"], f"old version installed {len(before['old_migrations'])} migrations")
+        if before["old_migrations"]:
+            ok(True, f"old version installed {len(before['old_migrations'])} migrations")
+        else:
+            # Some old versions stored nothing; the upgrade must still work
+            print("  [note] old version installed no migrations")
         if marker:
             ok(marker[0] in before["old_config"], f"--setting {marker[0]} is one of the old version's settings")
 

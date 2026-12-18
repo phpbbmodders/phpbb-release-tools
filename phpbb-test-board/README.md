@@ -176,6 +176,8 @@ Saves PNG screenshots of an extension's or style's pages with [Playwright](https
 
 `phpbbmodders/ageverification` turns on asking on the whole board and saves, as a guest, the age confirmation page (on a computer and a phone), the same page with login required, and the "too young" page as a visitor who said no sees it (the cookie that remembers the answer is set first, so there is no link back). As the admin it saves the ACP settings (in full) and the forum setting in Manage forums, with asking on the whole board turned off and that forum switched on. Use `--seed` with seed-forum's standard fixtures.
 
+`phpbbmodders/annualstar` gives the busiest topic's first four posters 23, 12, 7 and 2 years of membership, one in each colour tier, and saves their posts' author details side by side in the default one-numbered-star style, in the one-star-per-year style, and with that style limited to 10 stars, then a profile and the ACP settings. Use `--seed` with seed-forum's standard fixtures.
+
 `phpbbmodders/printallposts` sets the board to two posts per page, so the busiest topic spans two pages, then saves the **Topic tools** menu open on it and the **Print all** page showing every post, both as a guest. Use `--seed` with seed-forum's standard fixtures.
 
 `phpbbmodders/posteripinviewtopic` gives the busiest topic's posts the IP address 8.8.8.8 (seeded posts come from 127.0.0.1, which the extension hides) and saves, as the admin, the address in a post's profile column and its lookup popup. The lookup is real: the board asks ip-api.com, so the run needs internet access. Use `--seed` with seed-forum's standard fixtures.
@@ -206,9 +208,11 @@ For an extension that moved to a new composer name and PHP namespace, for exampl
 It installs the old version, then upgrades the way an admin would: the new version must refuse to enable while the old one is enabled, then the old one is disabled, the new one enabled and the old files deleted. It then checks that:
 - the migration history moved to the new name and kept its original timestamps, so nothing ran again;
 - no migration name or dependency, ACP module, notification type or setting name still uses the old name;
-- there are no duplicate ACP modules, and the old extension's record is gone;
+- no ACP module was installed twice (the new version may add modules of its own), and the old extension's record is gone;
 - every setting the old version added is still there, and `--setting` (changed before the upgrade) kept its value;
 - the board index, a topic and the extension's ACP pages load with no PHP errors.
+
+An old version that stored nothing, with no migrations, modules or settings, is fine: only its extension record has to go.
 
 For example, Stop Forum Spam from its last `rmcgirr83` release:
 
