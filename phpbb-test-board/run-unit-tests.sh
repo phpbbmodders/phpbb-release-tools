@@ -147,9 +147,13 @@ env_dir="${env_dir:-${PHPBB_UNIT_ENV:-$HOME/.cache/phpbb-release-tools/phpbb-$br
 php_major="$(php -r 'echo PHP_MAJOR_VERSION;')"
 
 # phpBB 3.3.x needs PHPUnit 9 on PHP 8, as phpBB's own CI installs it.
+# Composer 2.9 and later refuse the symfony/yaml 4.4-6.4 releases that this
+# pins, because they have security advisories. This copy of phpBB is only a
+# local test checkout, so the block is turned off for these two commands.
 use_phpunit9() {
   (
     cd "$env_dir/phpBB"
+    export COMPOSER_NO_SECURITY_BLOCKING=1
     composer remove phpunit/dbunit --dev --update-with-dependencies --no-interaction
     composer require symfony/yaml:^4.4 misantron/dbunit:5.2.1 phpunit/phpunit:^9.3 doctrine/instantiator:^1.4 \
       --dev --update-with-all-dependencies --ignore-platform-reqs --no-interaction
