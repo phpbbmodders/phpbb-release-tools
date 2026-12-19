@@ -2506,9 +2506,11 @@ def check_ageverification(b: Board) -> None:
     leaves bots, command-line scripts and the login/ACP pages alone, saves a member's answer on their account, asks
     again when the age is raised, skips members with an old enough birthday when set, makes guests log in when
     login is required, asks in a forum and the forums below it and keeps that forum out of search, feeds and
-    attachment links, remembers a "too young" answer, turns away members whose birthday is too young, marks its
-    pages noindex, never redirects off the board, saves its ACP settings (an empty text too, without a warning), and asks everyone
-    again on request."""
+    attachment links, remembers a "too young" answer (for members on their account, on every device, while a
+    guest's answer never sticks to an account), adds members' answers to their user notes, deactivates members who
+    say they are too young when set (never founders) and asks them again once reactivated, turns away members whose
+    birthday is too young, marks its pages noindex, never redirects off the board, saves its ACP settings (an empty
+    text too, without a warning), and asks everyone again on request."""
     gate_path = b.route("ageverification")
 
     def set_config(name: str, value: object) -> None:
@@ -2518,6 +2520,18 @@ def check_ageverification(b: Board) -> None:
         """Whether a page sends the visitor to the gate."""
         r = session.get(f"{b.base}/{path}", allow_redirects=False, **kwargs)
         return r.status_code in (301, 302, 303) and gate_path in r.headers.get("Location", "")
+
+    def user_notes(user_id: int) -> list:
+        """Log entries in a member's user notes, oldest first."""
+        return [row[0] for row in b.sql("SELECT log_operation FROM phpbb_log WHERE log_type = 3 AND reportee_id = ? "
+                                        "ORDER BY log_id", (user_id,))]
+
+    def leave(session: requests.Session) -> str:
+        """Press "I am under ..." on the gate page and return the page shown."""
+        page_url = f"{b.base}/{gate_path}"
+        action, fields = form_fields(session.get(page_url).text, "ageverification")
+        time.sleep(1.1)
+        return session.post(page_url, data={**fields, "ageverification_leave": "1"}).text
 
     def confirm(session: requests.Session, query: str = "", keep_cookie: bool = True) -> requests.Response:
         """Press "I am ... or older" on the gate page and follow the one hop back to it that checks the
@@ -2543,6 +2557,8 @@ def check_ageverification(b: Board) -> None:
 
     guest = requests.Session()
     ok(not gated(guest, "index.php"), "nothing is gated until the admin turns it on")
+    ok([str(row[0]) for row in b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'ageverification_deactivate'")] == ["0"],
+       "deactivating members who are too young is off after installing")
 
     set_config("ageverification_enabled", 1)
     b.purge_cache()
@@ -2596,6 +2612,7 @@ def check_ageverification(b: Board) -> None:
     confirm(member)
     stored = b.sql("SELECT user_ageverification FROM phpbb_users WHERE user_id = ?", (member_id,))
     ok(int(stored[0][0]) == 18, "a member's confirmation is saved on their account")
+    ok(user_notes(member_id) == ["LOG_AGEVERIFICATION_CONFIRMED"], "a member's confirmation is added to their user notes")
     other_device = requests.Session()
     b.login(other_device, "agmember", member_pw)
     ok(not gated(other_device, "index.php"), "the member is not asked again on another device")
@@ -2603,6 +2620,74 @@ def check_ageverification(b: Board) -> None:
     b.purge_cache()
     ok(gated(other_device, "index.php") and gated(guest, "index.php"), "raising the minimum age asks everyone again")
     set_config("ageverification_min_age", 18)
+    b.purge_cache()
+
+    refuser_pw = secrets.token_urlsafe(12)
+    refuser_id = b.add_user("agrefuser", refuser_pw)
+    refuser, refuser_phone = requests.Session(), requests.Session()
+    b.login(refuser, "agrefuser", refuser_pw)
+    b.login(refuser_phone, "agrefuser", refuser_pw)
+    page = leave(refuser)
+    saved = b.sql("SELECT user_ageverification_no, user_type FROM phpbb_users WHERE user_id = ?", (refuser_id,))[0]
+    version = int(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'ageverification_version'")[0][0])
+    ok("Sorry, you must be 18 or older" in page and "has been deactivated" not in page
+       and int(saved[0]) == version and int(saved[1]) == 0,
+       'a member\'s "I am under 18" is saved on their account, without deactivating it while that is off')
+    page = refuser_phone.get(f"{b.base}/{gate_path}").text
+    ok("Sorry, you must be 18 or older" in page and 'name="ageverification_confirm"' not in page,
+       'the member\'s "no" follows them to another device')
+    ok(user_notes(refuser_id) == ["LOG_AGEVERIFICATION_REFUSED"], 'a member\'s "no" is added to their user notes')
+
+    shared_pw = secrets.token_urlsafe(12)
+    shared_id = b.add_user("agshared", shared_pw)
+    b.login(young, "agshared", shared_pw)  # the browser that said "no" as a guest
+    page = young.get(f"{b.base}/{gate_path}").text
+    ok('name="ageverification_confirm"' in page
+       and int(b.sql("SELECT user_ageverification_no FROM phpbb_users WHERE user_id = ?", (shared_id,))[0][0]) == 0,
+       'a guest\'s "no" does not stick to the account that logs in afterwards')
+
+    set_config("ageverification_deactivate", 1)
+    b.purge_cache()
+    deact_pw = secrets.token_urlsafe(12)
+    deact_id = b.add_user("agdeact", deact_pw)
+    deact = requests.Session()
+    b.login(deact, "agdeact", deact_pw)
+    page = leave(deact)
+    row = b.sql("SELECT user_type, user_inactive_reason FROM phpbb_users WHERE user_id = ?", (deact_id,))[0]
+    sessions = int(b.sql("SELECT COUNT(*) FROM phpbb_sessions WHERE session_user_id = ?", (deact_id,))[0][0])
+    ok("has been deactivated" in page and int(row[0]) == 1 and int(row[1]) == 3 and sessions == 0,
+       'when set, a member\'s "no" deactivates their account and logs them out')
+    ok(user_notes(deact_id) == ["LOG_AGEVERIFICATION_REFUSED", "LOG_AGEVERIFICATION_DEACTIVATED"],
+       "the deactivation is added to the member's user notes")
+    founder = requests.Session()
+    b.login(founder)  # the board admin, a founder
+    founder_id = int(b.sql("SELECT user_id FROM phpbb_users WHERE username_clean = ?", (b.admin_user.lower(),))[0][0])
+    page = leave(founder)
+    ok("has been deactivated" not in page
+       and int(b.sql("SELECT user_type FROM phpbb_users WHERE user_id = ?", (founder_id,))[0][0]) == 3,
+       "a founder is never deactivated")
+    b.sql("UPDATE phpbb_users SET user_ageverification_no = 0 WHERE user_id = ?", (founder_id,))
+    set_config("ageverification_deactivate", 0)
+    b.purge_cache()
+
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    user_url = f"{b.base}/adm/index.php?i=users&mode=overview&u={deact_id}&sid={sid}"
+    action, fields = form_fields(admin.get(user_url).text, "user_quick_tools")
+    post_back(admin, f"{b.base}/adm", user_url, action, {**fields, "action": "active", "update": "Submit"})
+    row = b.sql("SELECT user_type, user_ageverification_no FROM phpbb_users WHERE user_id = ?", (deact_id,))[0]
+    ok(int(row[0]) == 0 and int(row[1]) == 0, "reactivating the member in the ACP forgets their \"no\"")
+    deact = requests.Session()
+    b.login(deact, "agdeact", deact_pw)
+    ok('name="ageverification_confirm"' in deact.get(f"{b.base}/{gate_path}").text,
+       "the reactivated member is asked again")
+    notes = admin.get(f"{b.base}/adm/index.php?i=users&mode=feedback&u={deact_id}&sid={sid}").text
+    ok("Age Verification: answered being under 18" in notes and "account deactivated after answering" in notes
+       and "LOG_AGEVERIFICATION" not in notes, "the ACP user notes show the member's answers")
+    b.sql("UPDATE phpbb_users SET user_ageverification = 99 WHERE user_id = ?", (founder_id,))
+    notes = admin.get(f"{b.base}/mcp.php?i=notes&mode=user_notes&u={refuser_id}").text
+    ok("Age Verification: answered being under 18" in notes and "LOG_AGEVERIFICATION" not in notes,
+       "the MCP user notes show the member's answers")
 
     bday_pw = secrets.token_urlsafe(12)
     bday_id = b.add_user("agbirthday", bday_pw)
@@ -2695,22 +2780,21 @@ def check_ageverification(b: Board) -> None:
     ok(r.status_code == 200 and r.content.startswith(b"\x89PNG"), "the attachment opens after confirming")
     b.sql("UPDATE phpbb_forums SET forum_ageverification = 0 WHERE forum_id = ?", (parent_id,))
 
-    admin = requests.Session()
-    sid = b.login(admin, acp=True)
     page_url = f"{b.base}/adm/index.php?i=-phpbbmodders-ageverification-acp-main_module&mode=settings&sid={sid}"
     settings = admin.get(page_url).text
-    ok('id="ageverification_min_age"' in settings and 'id="ageverification_birthday_skip"' in settings, "the ACP settings page loads")
+    ok('id="ageverification_min_age"' in settings and 'id="ageverification_deactivate"' in settings, "the ACP settings page loads")
     action, fields = form_fields(settings, "acp_ageverification")
     data = {**fields, "ageverification_enabled": "1", "ageverification_min_age": "19", "ageverification_guest_time": "12",
             "ageverification_guest_unit": "h", "ageverification_require_login": "0",
-            "ageverification_birthday_skip": "0", "ageverification_text": "[b]Adults only[/b]",
+            "ageverification_birthday_skip": "0", "ageverification_deactivate": "1", "ageverification_text": "[b]Adults only[/b]",
             "ageverification_exit_url": "https://example.com/", "submit": "Submit"}
     post_back(admin, f"{b.base}/adm", page_url, action, data)
     saved = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN "
                        "('ageverification_enabled', 'ageverification_min_age', 'ageverification_guest_time', "
-                       "'ageverification_guest_unit', 'ageverification_exit_url')"))
+                       "'ageverification_guest_unit', 'ageverification_exit_url', 'ageverification_deactivate')"))
     ok(saved == {"ageverification_enabled": "1", "ageverification_min_age": "19", "ageverification_guest_time": "12",
-                 "ageverification_guest_unit": "h", "ageverification_exit_url": "https://example.com/"},
+                 "ageverification_guest_unit": "h", "ageverification_exit_url": "https://example.com/",
+                 "ageverification_deactivate": "1"},
        "the ACP saves the settings")
     b.purge_cache()
     leaver = requests.Session()
@@ -2748,8 +2832,11 @@ def check_ageverification(b: Board) -> None:
     b.purge_cache()
     saved = b.sql("SELECT COUNT(*) FROM phpbb_users WHERE user_ageverification <> 0")[0][0]
     ok("asked to confirm their age again" in done and int(saved) == 0, "Ask everyone again forgets members' answers")
+    ok('name="ageverification_confirm"' in refuser_phone.get(f"{b.base}/{gate_path}").text,
+       "Ask everyone again forgets members' \"no\" answers too")
     ok(gated(before, "index.php"), "Ask everyone again makes guests' earlier answers stop counting")
     set_config("ageverification_enabled", 0)
+    set_config("ageverification_deactivate", 0)
     b.purge_cache()
 
 
