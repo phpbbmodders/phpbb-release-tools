@@ -23,6 +23,7 @@ Exit status: 0 if every screenshot was saved, 1 if any failed, 2 for bad argumen
 import argparse
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -1309,8 +1310,9 @@ def shots_topicclaim(board: Board, shoot: Shooter, args: argparse.Namespace) -> 
 
 def shots_ageverification(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/ageverification: the age confirmation page as a guest (on a computer and a phone),
-    the same page when login is required, the "too young" page, the ACP settings, and the per-forum
-    setting in Manage forums.
+    the same page when login is required, the "too young" page, the page a member sees when their "no"
+    deactivates their account, that member's answers in the ACP user notes, the ACP settings, and the
+    per-forum setting in Manage forums.
 
     Run with --seed and seed-forum's bin/seed-standard-fixtures.php so Manage forums has a forum to
     edit. Asking on the whole board is turned on for the board shots; the ACP is never asked, so the
@@ -1334,6 +1336,30 @@ def shots_ageverification(board: Board, shoot: Shooter, args: argparse.Namespace
     set_config(board, {"ageverification_require_login": "1"})
     shoot.shot("ageverification-login-required", gate, selector="#wrap")
     set_config(board, {"ageverification_require_login": "0"})
+
+    # A member who pressed "I am under 18" with deactivation on
+    member_password = secrets.token_urlsafe(12)
+    member_id = board.add_user("Jordan", member_password)
+
+    def answer(p, button: str) -> None:
+        p.goto(f"{board.base}/ucp.php?mode=login", wait_until="networkidle")
+        p.fill("#username", "Jordan")
+        p.fill("#password", member_password)
+        p.wait_for_timeout(1100)  # phpBB's minimum time before a form may be submitted
+        p.click("input[name=login]")
+        p.goto(f"{board.base}/{gate}", wait_until="networkidle")
+        p.wait_for_timeout(1100)
+        p.click(f"button[name={button}], input[name={button}]")
+        p.wait_for_load_state("networkidle")
+
+    def said_no_as_member(p) -> None:
+        answer(p, "ageverification_leave")
+
+    set_config(board, {"ageverification_deactivate": "1"})
+    shoot.shot("ageverification-deactivated", gate, selector="#wrap", prepare=said_no_as_member)
+    set_config(board, {"ageverification_deactivate": "0"})
+    shoot.shot("ageverification-user-notes", f"adm/index.php?i=users&mode=feedback&u={member_id}&sid={{sid}}",
+               admin=True, selector="#main")
     shoot.shot("ageverification-acp-settings",
                "adm/index.php?i=-phpbbmodders-ageverification-acp-main_module&mode=settings&sid={sid}",
                admin=True, full_page=True)
