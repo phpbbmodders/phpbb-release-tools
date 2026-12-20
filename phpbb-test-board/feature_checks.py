@@ -1452,6 +1452,8 @@ def check_contactadmin(b: Board) -> None:
     ok(int(b.sql("SELECT COUNT(msg_id) FROM phpbb_privmsgs")[0][0]) == before_pms + 1,
        "the message was stored as a private message")
 
+    check_contactadmin_extension_captcha(b, contact_url)
+
     if not b.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'contactadmin_header_link'"):
         print("  [skip] header/footer link settings (not in this version)")
         return
@@ -1498,6 +1500,51 @@ def check_contactadmin(b: Board) -> None:
     changed = sorted(k for k in before if before[k] != after.get(k)
                      and k not in ("contactadmin_header_link", "contactadmin_footer_link"))
     ok(not changed, "saving the settings changed no other setting" + (f": {changed}" if changed else ""))
+
+
+def check_contactadmin_extension_captcha(b: Board, contact_url: str) -> None:
+    """The guest contact form with a CAPTCHA from another extension (Sortables CAPTCHA).
+
+    Its template includes its CSS by a bare file name, which phpBB only finds in
+    the CAPTCHA's own extension when the contact page includes the template with
+    phpBB's INCLUDE rather than Twig's include. Runs only when
+    derky/sortablescaptcha is enabled on the board too.
+    """
+    active = b.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'derky/sortablescaptcha'")
+    if not active or str(active[0][0]) != "1":
+        print("  [skip] CAPTCHA from another extension (derky/sortablescaptcha not enabled)")
+        return
+    # Sortables orders by RAND() on phpBB's sqlite3 layer, which SQLite lacks, so it can't show there
+    if b.php("echo $db->get_sql_layer();").strip().endswith("sqlite3"):
+        print("  [skip] CAPTCHA from another extension (Sortables CAPTCHA does not run on SQLite)")
+        return
+    lang = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'default_lang'")[0][0]
+    previous_plugin = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'captcha_plugin'")[0][0]
+    # Sortables only shows when it has a question in the board's default language
+    b.sql("INSERT INTO phpbb_sortables_questions (sort, lang_id, lang_iso, question_text, name_left, name_right) "
+          "VALUES (0, 0, ?, 'Feature check question', 'Left', 'Right')", (lang,))
+    qid = b.sql("SELECT MAX(question_id) FROM phpbb_sortables_questions")[0][0]
+    for answer_sort, text in ((0, "Left answer"), (1, "Right answer")):
+        b.sql("INSERT INTO phpbb_sortables_answers (question_id, answer_sort, answer_text) VALUES (?, ?, ?)",
+              (qid, answer_sort, text))
+    b.sql("UPDATE phpbb_config SET config_value = 'derky.sortablescaptcha.captcha.sortables' "
+          "WHERE config_name = 'captcha_plugin'")
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'contactadmin_confirm'")
+    b.purge_cache()
+    try:
+        page = requests.get(contact_url).text
+        error = re.search(r"(?:Unable to find template|SQL ERROR)[^<]{0,200}", page)
+        ok(not error and 'name="message"' in page,
+           "guest contact form loads with Sortables CAPTCHA" + (f": {html.unescape(error.group(0))}" if error else ""))
+        ok("Feature check question" in page, "Sortables CAPTCHA question shown on the contact form")
+        ok(re.search(r'<link[^>]+sortablescaptcha\.css', page) is not None,
+           "Sortables CAPTCHA stylesheet linked from the contact form")
+    finally:
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'captcha_plugin'", (previous_plugin,))
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'contactadmin_confirm'")
+        b.sql("DELETE FROM phpbb_sortables_answers WHERE question_id = ?", (qid,))
+        b.sql("DELETE FROM phpbb_sortables_questions WHERE question_id = ?", (qid,))
+        b.purge_cache()
 
 
 def check_nationalflags(b: Board) -> None:
