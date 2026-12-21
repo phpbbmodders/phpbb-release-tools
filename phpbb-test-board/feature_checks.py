@@ -635,6 +635,48 @@ def check_posteripinviewtopic(b: Board) -> None:
             ok(s.get(lookup, headers=ajax).status_code == 403, f"{label} gets 403 from the lookup")
 
 
+def check_quickmodtop(b: Board) -> None:
+    """The Quick-mod tools dropdown shows in the top action bar for moderators only, with the bottom one's options."""
+    forum = b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0]
+    mod_pw, member_pw = secrets.token_urlsafe(12), secrets.token_urlsafe(12)
+    mod_id = b.add_user("qmtmod", mod_pw)
+    b.add_user("qmtmember", member_pw)
+    # Standard Moderator in the welcome post's forum only, not a global moderator
+    role = b.sql("SELECT role_id FROM phpbb_acl_roles WHERE role_name = 'ROLE_MOD_STANDARD'")[0][0]
+    b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+          "VALUES (?, ?, 0, ?, 0)", (mod_id, forum, role))
+    b.sql("UPDATE phpbb_users SET user_permissions = ''")
+    b.purge_cache()
+
+    def bar(body: str, which: str) -> str:
+        m = re.search(r'(?s)<div class="action-bar bar-%s">(.*?)<div class="pagination">' % which, body)
+        return m.group(1) if m else ""
+
+    def options(block: str, div_id: str) -> list:
+        m = re.search(r'(?s)<div[^>]*id="%s".*?</ul>' % div_id, block)
+        return re.findall(r'<li><a href="([^"]+)"', m.group(0)) if m else []
+
+    for label, user, pw, allowed in (("administrator", None, None, True), ("moderator of the forum", "qmtmod", mod_pw, True),
+                                      ("member", "qmtmember", member_pw, False), ("guest", "", "", False)):
+        s = requests.Session()
+        if user != "":
+            b.login(s, user, pw)
+        body = s.get(f"{b.base}/viewtopic.php?t=1").text
+        top, bottom = bar(body, "top"), bar(body, "bottom")
+        ok(top and bottom, f"{label}: the topic page has both action bars")
+        top_opts, bottom_opts = options(top, "quickmod-top"), options(bottom, "quickmod")
+        if allowed:
+            ok(top_opts and top_opts == bottom_opts, f"{label} gets the top Quick-mod dropdown with the bottom one's options")
+            ok(top.find('id="quickmod-top"') > top.find("topic-tools") >= 0, f"{label}: it comes after Topic tools")
+            ok("fa-gavel" in top and "dropdown-up" not in top, f"{label}: it has the gavel icon and opens downward")
+            # Without the float its container spans the bar and the menu opens at the far left
+            ok(re.search(r'class="[^"]*\bdropdown-container-left\b[^"]*"[^>]*id="quickmod-top"', top),
+               f"{label}: it floats like Topic tools, so the menu opens under its button")
+        else:
+            ok('id="quickmod-top"' not in body and not bottom_opts, f"{label} gets no Quick-mod dropdown")
+        ok(body.count('id="quickmod-top"') <= 1, f"{label}: the top dropdown appears at most once")
+
+
 def check_printallposts(b: Board) -> None:
     # A reply, so the topic has two posts, and an image attached to the welcome post
     forum = b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0]
@@ -2996,6 +3038,7 @@ CHECKS = {
     "phpbbmodders/separatebots": check_separatebots,
     "phpbbmodders/posteripinviewtopic": check_posteripinviewtopic,
     "phpbbmodders/printallposts": check_printallposts,
+    "phpbbmodders/quickmodtop": check_quickmodtop,
     "phpbbmodders/reassignthumbs": check_reassignthumbs,
     "rmcgirr83/removeextension": check_removeextension,
     "phpbbstudio/tlink": check_tlink,
