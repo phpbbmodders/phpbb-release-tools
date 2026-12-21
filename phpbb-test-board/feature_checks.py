@@ -14,6 +14,7 @@ Test users get random throwaway passwords that are never printed.
 Exit status: 0 if every check passed, 1 if any failed, 2 for bad arguments.
 """
 import argparse
+import gzip
 import hashlib
 import html
 import io
@@ -1456,6 +1457,7 @@ def check_contactadmin(b: Board) -> None:
        "the message was stored as a private message")
 
     check_contactadmin_extension_captcha(b, contact_url)
+    check_contactadmin_acp_gzip(b)
 
     if not b.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'contactadmin_header_link'"):
         print("  [skip] header/footer link settings (not in this version)")
@@ -1547,6 +1549,51 @@ def check_contactadmin_extension_captcha(b: Board, contact_url: str) -> None:
         b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'contactadmin_confirm'")
         b.sql("DELETE FROM phpbb_sortables_answers WHERE question_id = ?", (qid,))
         b.sql("DELETE FROM phpbb_sortables_questions WHERE question_id = ?", (qid,))
+        b.purge_cache()
+
+
+def check_contactadmin_acp_gzip(b: Board) -> None:
+    """Contact Admin's ACP pages with phpBB's GZip compression on.
+
+    phpBB only starts compressing an ACP page after the module has run, so a PHP
+    error while the page is sent reaches the browser as a broken gzip stream
+    ("Content encoding error") instead of an error message. Fetches the
+    settings page and the extension's Details page without letting requests
+    decode them, and checks that each one is valid gzip with the expected page
+    inside.
+    """
+    previous = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'gzip_compress'")[0][0]
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'gzip_compress'")
+    b.purge_cache()
+    try:
+        admin = requests.Session()
+        sid = b.login(admin, acp=True)
+        mid = b.sql("SELECT module_id FROM phpbb_modules WHERE module_basename LIKE '%contactadmin%' "
+                    "AND module_mode = 'configuration'")[0][0]
+        pages = {
+            "settings page": (f"{b.base}/adm/index.php?i={mid}&sid={sid}", 'id="contactadmin"'),
+            "Details page": (f"{b.base}/adm/index.php?i=acp_extensions&mode=main&action=details"
+                             f"&ext_name=phpbbmodders%2Fcontactadmin&sid={sid}", "phpbbmodders/contactadmin"),
+        }
+        for label, (url, marker) in pages.items():
+            r = admin.get(url, headers={"Accept-Encoding": "gzip"}, stream=True, timeout=60)
+            raw = r.raw.read(decode_content=False)
+            encoding = r.headers.get("Content-Encoding", "")
+            body, problem = "", ""
+            if encoding != "gzip":
+                problem = f"not compressed (Content-Encoding: {encoding or 'none'})"
+            else:
+                try:
+                    body = gzip.decompress(raw).decode("utf-8", "replace")
+                except (OSError, EOFError) as e:
+                    problem = f"broken gzip ({len(raw)} bytes): {e}"
+                if not problem and marker not in body:
+                    problem = f"page incomplete ({len(body)} bytes after decompressing)"
+            ok(not problem and r.status_code == 200 and marker in body,
+               f"ACP {label} with GZip compression on is valid gzip and complete"
+               + (f": {problem}" if problem else ""))
+    finally:
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'gzip_compress'", (previous,))
         b.purge_cache()
 
 
