@@ -350,14 +350,41 @@ def check_restorejumpbox(b: Board) -> None:
 
 def check_knowledgebase(b: Board) -> None:
     """phpbbmodders/knowledgebase: the ACP adds a category (a forged form or move link is refused), a member
-    submits an article that stays hidden until a moderator approves it, then readers see and find it."""
+    submits an article that stays hidden until a moderator approves it, then readers see and find it.
+
+    seed-forum's Knowledge Base fixtures turn on URL rewriting, which PHP's built-in server cannot do on
+    phpBB 3.3 (its forms would post to /knowledgebase/... without app.php). The check turns it off for its
+    run there and back on afterwards."""
+    rewrite = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'enable_mod_rewrite'")
+    turned_off = bool(rewrite) and str(rewrite[0][0]) == "1" and b.route("").startswith("app.php")
+    if turned_off:
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'enable_mod_rewrite'")
+        b.purge_cache()
+    try:
+        knowledgebase_steps(b)
+    finally:
+        if turned_off:
+            b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'enable_mod_rewrite'")
+            b.purge_cache()
+
+
+def knowledgebase_steps(b: Board) -> None:
+    """The steps of check_knowledgebase, with URL rewriting off on phpBB 3.3."""
     admin = requests.Session()
     sid = b.login(admin, acp=True)
     manage = f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp-manage_module&mode=manage&sid={sid}"
     name = "KB check " + secrets.token_hex(3)
 
+    # The extension's own table names (kb_* in older builds, pmkb_* now), from its config/tables.yml
+    def table(key: str) -> str:
+        return b.php(f"echo $phpbb_container->getParameter('tables.{key}');", check=True).strip()
+
+    articles, categories = table("articles_table"), table("categories_table")
+    options, groups = table("kb_options_table"), table("kb_groups_table")
+    fields_table, values_table = table("kb_fields_table"), table("kb_field_values_table")
+
     def category() -> list:
-        return b.sql("SELECT category_id FROM phpbb_kb_categories WHERE category_name = ?", (name,))
+        return b.sql(f"SELECT category_id FROM {categories} WHERE category_name = ?", (name,))
 
     page_url = f"{manage}&action=add&parent_id=0"
     action, fields = form_fields(admin.get(page_url, timeout=20).text)
@@ -380,11 +407,11 @@ def check_knowledgebase(b: Board) -> None:
     b.add_user("kbreader" + suffix, reader_pw)
     registered = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'REGISTERED'")[0][0])
     view = int(b.sql("SELECT auth_option_id FROM phpbb_acl_options WHERE auth_option = 'u_kb_view'")[0][0])
-    add = int(b.sql("SELECT auth_option_id FROM phpbb_kb_options WHERE auth_option = 'kb_u_add'")[0][0])
+    add = int(b.sql(f"SELECT auth_option_id FROM {options} WHERE auth_option = 'kb_u_add'")[0][0])
     b.sql("DELETE FROM phpbb_acl_groups WHERE group_id = ? AND auth_option_id = ?", (registered, view))
     b.sql("INSERT INTO phpbb_acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
           "VALUES (?, 0, ?, 0, 1)", (registered, view))
-    b.sql("INSERT INTO phpbb_kb_groups (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
+    b.sql(f"INSERT INTO {groups} (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
           (registered, cat_id, add))
     b.sql("UPDATE phpbb_users SET user_permissions = ''")
     b.purge_cache()
@@ -396,14 +423,18 @@ def check_knowledgebase(b: Board) -> None:
     page_url = f"{b.base}/{b.route('knowledgebase/posting')}?id={cat_id}"
     # Required custom fields (seed-forum's fixtures have some) get their first enabled value
     required = {f"field_values[{field_id}][]": str(value_id) for field_id, value_id in b.sql(
-        "SELECT f.field_id, MIN(v.value_id) FROM phpbb_kb_fields f JOIN phpbb_kb_field_values v "
+        f"SELECT f.field_id, MIN(v.value_id) FROM {fields_table} f JOIN {values_table} v "
         "ON v.field_id = f.field_id WHERE f.field_required = 1 AND v.enabled = 1 GROUP BY f.field_id")}
     action, fields = form_fields(author.get(page_url, timeout=20).text, "postform")
-    post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
-              "message": f"Body with the word {word}.", "submit": "Submit"})
-    article = b.sql("SELECT article_id, approved FROM phpbb_kb_articles WHERE article_title = ?", (title,))
+    body = post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                     "message": f"Body with the word {word}.", "submit": "Submit"})
+    article = b.sql(f"SELECT article_id, approved FROM {articles} WHERE article_title = ?", (title,))
     ok(article and int(article[0][1]) == 0, "a member submits an article, which waits for approval")
     if not article:
+        # Say what the board answered, so a failure can be looked into
+        errors = re.findall(r'<(?:p|div|dd)[^>]*class="[^"]*error[^"]*"[^>]*>(.*?)</(?:p|div|dd)>', body, re.S)
+        text = " | ".join(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", e)).strip() for e in errors if e.strip())
+        print(f"      the board answered: {text or 'no error message; ' + str(len(fields)) + ' form fields found'}")
         return
     art_id = int(article[0][0])
     article_url = f"{b.base}/{b.route('knowledgebase/article')}?k={art_id}"
@@ -424,7 +455,7 @@ def check_knowledgebase(b: Board) -> None:
                  {"action": "approve", "skip_message": "1"}):
         action, fields = form_fields(admin.get(approve_url, timeout=20).text)
         post_back(admin, b.base, approve_url, action, {**fields, **step})
-    ok(int(b.sql("SELECT approved FROM phpbb_kb_articles WHERE article_id = ?", (art_id,))[0][0]) == 1,
+    ok(int(b.sql(f"SELECT approved FROM {articles} WHERE article_id = ?", (art_id,))[0][0]) == 1,
        "a moderator assigns it to a team, marks it reviewed and approves it")
     ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
     search = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?keywords={word}&sf=all&cid=0", timeout=20).text
