@@ -1029,6 +1029,38 @@ def shots_annualstar(board: Board, shoot: Shooter, args: argparse.Namespace) -> 
     set_config(board, {"annualstar_display_mode": "0", "annualstar_max_stars": "0"})
 
 
+def shots_contactadmin_sortables(board: Board, shoot: Shooter) -> None:
+    """The guest contact form with Sortables CAPTCHA, when derky/sortablescaptcha is enabled.
+
+    Adds a Sortables question for the board's default language, turns the
+    contact form CAPTCHA on, takes the shots, then removes the question and
+    turns the CAPTCHA off again. Skipped on SQLite, where Sortables CAPTCHA
+    fails on its own RAND().
+    """
+    active = board.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'derky/sortablescaptcha'")
+    if not active or str(active[0][0]) != "1":
+        return
+    if board.php("echo $db->get_sql_layer();").strip().endswith("sqlite3"):
+        print("  [skip] contactadmin-guest-sortables: Sortables CAPTCHA does not run on SQLite")
+        return
+    lang = board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'default_lang'")[0][0]
+    previous_plugin = board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'captcha_plugin'")[0][0]
+    board.sql("INSERT INTO phpbb_sortables_questions (sort, lang_id, lang_iso, question_text, name_left, name_right) "
+              "VALUES (0, 0, ?, 'Sort these into fruit and vegetables.', 'Fruit', 'Vegetables')", (lang,))
+    qid = board.sql("SELECT MAX(question_id) FROM phpbb_sortables_questions")[0][0]
+    for answer_sort, text in ((0, "Apple"), (0, "Banana"), (1, "Carrot"), (1, "Potato")):
+        board.sql("INSERT INTO phpbb_sortables_answers (question_id, answer_sort, answer_text) VALUES (?, ?, ?)",
+                  (qid, answer_sort, text))
+    set_config(board, {"captcha_plugin": "derky.sortablescaptcha.captcha.sortables", "contactadmin_confirm": "1"})
+    try:
+        shoot.shot("contactadmin-guest-sortables", "app.php/contactadmin", full_page=True)
+        shoot.shot("contactadmin-guest-sortables-captcha", "app.php/contactadmin", selector=".captcha-panel")
+    finally:
+        board.sql("DELETE FROM phpbb_sortables_answers WHERE question_id = ?", (qid,))
+        board.sql("DELETE FROM phpbb_sortables_questions WHERE question_id = ?", (qid,))
+        set_config(board, {"captcha_plugin": previous_plugin, "contactadmin_confirm": "0"})
+
+
 def shots_contactadmin(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/contactadmin: the contact form and its ACP settings.
 
@@ -1041,7 +1073,10 @@ def shots_contactadmin(board: Board, shoot: Shooter, args: argparse.Namespace) -
     contactadmin-acp-nav-links, -header-link-off and -footer-link-on show the
     11/01/2026 navigation link settings: the two settings, and the header and
     footer of a board with the header link turned off. They need 1.6.2-dev
-    or later.
+    or later. contactadmin-guest-sortables and -sortables-captcha show the
+    12/20/2026 fix: the guest form, and its CAPTCHA panel, with Sortables
+    CAPTCHA. They are only taken when derky/sortablescaptcha is enabled on a
+    board that isn't SQLite, where Sortables CAPTCHA can't run.
     """
     set_config(board, CONTACTADMIN_CONFIG)
     acp = "adm/index.php?i=-phpbbmodders-contactadmin-acp-contactadmin_module&mode=configuration&sid={sid}"
@@ -1071,6 +1106,8 @@ def shots_contactadmin(board: Board, shoot: Shooter, args: argparse.Namespace) -
         shoot.shot("contactadmin-footer-link-on", "index.php", selector="#page-footer .navbar",
                    prepare=highlight_contact_link)
         set_config(board, {"contactadmin_header_link": "1"})
+
+    shots_contactadmin_sortables(board, shoot)
 
     # Send a guest message by forum post, then show the topic the contact bot posted
     set_config(board, {"contactadmin_method": "1", "contactadmin_gdpr": "0", "contactadmin_username_chk": "0"})
