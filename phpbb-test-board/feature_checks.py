@@ -757,9 +757,11 @@ def check_topicdescription(b: Board) -> None:
         print("  [skip] this version has no configurable length limit")
         return
     start = str(has_limit[0][0])
-    ok(f'maxlength="{start}"' in page and f"Characters left: {start}" in page,
-       f"the field allows {start} characters and the counter starts at {start}")
+    ok(f'maxlength="{start}"' in page and f">0 / {start}<" in page and f">0 of {start} characters used<" in page,
+       f"the field allows {start} characters and the counter shows 0 / {start}, "
+       "with the count in words for screen readers")
     ok(re.search(r"topicdescription/[^\"]*topic_description\.js", page), "the counter script is loaded")
+    ok(re.search(r"topicdescription/[^\"]*topic_description\.css", page), "the counter style sheet is loaded")
 
     settings_url = f"{b.base}/adm/index.php?i=acp_board&mode=post&sid={sid}"
     settings = admin.get(settings_url).text
@@ -799,7 +801,7 @@ def check_topicdescription(b: Board) -> None:
             return title, answer
 
         form = admin.get(page_url).text
-        ok('maxlength="200"' in form and "Characters left: 200" in form, "the form follows the new limit")
+        ok('maxlength="200"' in form and ">0 / 200<" in form, "the form follows the new limit")
 
         desc = ("Two hundred characters & more " * 10)[:200]
         title, _ = post(desc)
@@ -823,7 +825,8 @@ def check_topicdescription(b: Board) -> None:
         ok("The topic description is 201 characters long. The maximum allowed is 200." in answer
            and not b.sql("SELECT 1 FROM phpbb_topics WHERE topic_title = ?", (title,)),
            "a 201-character description gets an error and no topic is posted")
-        ok("Characters left: -1" in answer, "the redisplayed form counts the typed text, not its escaped form")
+        ok(">201 / 200<" in answer and "topic-desc-counter-limit" in answer,
+           "the redisplayed form counts the typed text, not its escaped form, and marks the limit")
 
         title, answer = post("&" * 60)
         ok("too long to save" in answer
@@ -854,7 +857,7 @@ def check_topicdescription_with_customtitlelength(b: Board, admin: requests.Sess
         b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'customtitlelength_show_counter'")
         b.purge_cache()
         form = admin.get(page_url).text
-        ok('data-customtitlelength-max="200"' in form and 'id="topic_title_chars_left_data"' in form,
+        ok('data-customtitlelength-max="200"' in form and 'id="topic_chars_counter_data"' in form,
            "the form has Custom Topic Title Length's 200 limit for the title counter")
         action, fields = form_fields(form, "postform")
         title = "long title probe " + secrets.token_hex(4) + " " + "t" * 130
@@ -912,11 +915,11 @@ def check_topicdescription_required(b: Board, admin: requests.Session, sid: str,
 
     form = admin.get(page_url).text
     # Twig's html_attr escaping writes spaces and colons as entities, so compare the unescaped value
-    counter = re.search(r'id="topic_title_chars_left_data"[^>]*data-chars-left-text="([^"]*)"', form)
-    ok(counter and html.unescape(counter.group(1)) == "Characters left: %d",
+    counter = re.search(r'id="topic_chars_counter_data"[^>]*data-count-text="([^"]*)"', form)
+    ok(counter and html.unescape(counter.group(1)) == "%1$d / %2$d",
        "the new-topic form carries the title counter")
     reply_form = admin.get(f"{b.base}/posting.php?mode=reply&t=1&sid={sid}").text
-    ok('name="subject"' in reply_form and "topic_title_chars_left_data" not in reply_form,
+    ok('name="subject"' in reply_form and "topic_chars_counter_data" not in reply_form,
        "a reply form has no title counter")
     ok('name="config[topicdescription_required]"' in admin.get(settings_url).text,
        "ACP Post settings has the required setting")
@@ -970,7 +973,7 @@ def check_topicdescription_required(b: Board, admin: requests.Session, sid: str,
         member = requests.Session()
         member_sid = b.login(member, name, password)
         form = member.get(f"{b.base}/posting.php?mode=post&f={forum}&sid={member_sid}").text
-        ok('name="topic_desc"' not in form and 'id="topic_title_chars_left_data"' in form,
+        ok('name="topic_desc"' not in form and 'id="topic_chars_counter_data"' in form,
            "without the permission: no description field, but the title counter")
         title, answer = topic_post(member, "")
         ok(empty_error not in answer and topic_id(title), "without the permission: a topic is posted")

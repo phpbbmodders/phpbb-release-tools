@@ -2106,8 +2106,8 @@ def shots_topicdescription(board: Board, shoot: Shooter, args: argparse.Namespac
     def type_description(p) -> None:
         p.fill("#subject", "Welcome to the new board")
         p.fill("#topic_desc", description)
-        p.wait_for_function("document.getElementById('topic_desc_chars_left').textContent.includes('"
-                            + str(200 - len(description)) + "')")
+        p.wait_for_function("document.getElementById('topic_desc_chars_counter').textContent.includes('"
+                            + str(len(description)) + " / 200')")
         show_field_start(p)
     shoot.shot("topicdescription-counter", f"posting.php?mode=post&f={forum}&sid={{sid}}", admin=True,
                selector="#postingbox fieldset.fields1", prepare=type_description)
