@@ -1563,14 +1563,17 @@ def shots_genders(board: Board, shoot: Shooter, args: argparse.Namespace) -> Non
 
 
 def shots_adduser(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """phpbbmodders/adduser: the Add User page, the CSV check page and the admin-copy setting.
+    """phpbbmodders/adduser: the Add User page, the CSV check page, the admin-copy setting and the export pages.
 
     Board email is on and the new-member post limit is set, so every option
     shows; nothing is created or sent. adduser-add-user has Global
     moderators chosen as the group, so the default-group choice offers it.
     adduser-csv-check is the check page for a small file with one row of
     each kind of problem. adduser-acp-admin-copy is the User registration
-    settings section that holds the admin-copy setting.
+    settings section that holds the admin-copy setting. adduser-export is the
+    founder-only export form, and adduser-export-files lists two exports the
+    page saved first (all users, then only Administrators); both files are
+    deleted afterwards.
     """
     set_config(board, {"email_enable": "1", "require_activation": "0", "new_member_post_limit": "3",
                        "allow_birthdays": "1"})
@@ -1598,6 +1601,29 @@ def shots_adduser(board: Board, shoot: Shooter, args: argparse.Namespace) -> Non
     shoot.shot("adduser-csv-check", acp.replace("{mode}", "csv"), admin=True, full_page=True, prepare=check_rows)
     shoot.shot("adduser-acp-admin-copy", "adm/index.php?i=acp_board&mode=registration&sid={sid}", admin=True,
                selector='fieldset:has(input[name="config[adduser_admin_copy]"])')
+
+    # The founder-only export pages, from adduser 1.0.7 on
+    if not (board.root / "ext/phpbbmodders/adduser/user_export.php").is_file():
+        return
+    shoot.cleanup.append(board.root / "store" / "phpbbmodders_adduser")
+
+    def export_twice(p) -> None:
+        """Save two exports through the export page, then open the export files list."""
+        export_url = p.url.replace("mode=exports", "mode=export")
+        list_url = p.url
+        for group in ("All users", "Administrators"):
+            p.goto(export_url, wait_until="networkidle")
+            p.select_option("#group", label=group)
+            p.wait_for_timeout(1200)  # phpBB's minimum time before a form may be submitted
+            p.click("input[name=export]")
+            p.get_by_text("The export file was saved").wait_for()
+            p.wait_for_timeout(1100)  # two exports a second apart get different names
+        p.goto(list_url, wait_until="networkidle")
+        p.locator("table.table1").first.wait_for()
+
+    shoot.shot("adduser-export", acp.replace("{mode}", "export"), admin=True, full_page=True)
+    shoot.shot("adduser-export-files", acp.replace("{mode}", "exports"), admin=True, full_page=True,
+               prepare=export_twice)
 
 
 def shots_autodbbackup(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
