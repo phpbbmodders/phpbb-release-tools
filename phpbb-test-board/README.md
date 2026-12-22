@@ -184,6 +184,8 @@ Saves PNG screenshots of an extension's or style's pages with [Playwright](https
 
 `phpbbmodders/printallposts` sets the board to two posts per page, so the busiest topic spans two pages, then saves the **Topic tools** menu open on it and the **Print all** page showing every post, both as a guest. Use `--seed` with seed-forum's standard fixtures.
 
+`phpbbmodders/lastpostmobile` saves, as a guest, the board index's first seeded category and a forum's subforum list on a phone, each with the last post line under every forum, and the same category on a desktop, where the line stays hidden. Each shot fails if the line or prosilver's Last post column is shown when it shouldn't be. Use `--seed` with seed-forum's standard fixtures, or `--seed-board` for phpBB 4.0.
+
 `phpbbmodders/quickmodtop` saves, as the admin, the busiest topic's top action bar with the Quick-mod tools button after Topic tools, and that dropdown open on a desktop and on a phone. Use `--seed` with seed-forum's standard fixtures, or `--seed-board` for phpBB 4.0.
 
 `phpbbmodders/posteripinviewtopic` gives the busiest topic's posts the IP address 8.8.8.8 (seeded posts come from 127.0.0.1, which the extension hides) and saves, as the admin, the address in a post's profile column and its lookup popup. The lookup is real: the board asks ip-api.com, so the run needs internet access. Use `--seed` with seed-forum's standard fixtures.
