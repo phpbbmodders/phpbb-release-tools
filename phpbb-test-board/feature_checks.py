@@ -1170,6 +1170,146 @@ def check_adduser(b: Board) -> None:
     language = b.root / "ext/phpbbmodders/adduser/language/en/info_acp_adduser.php"
     if language.is_file() and "ADDUSER_PASSWORD_REQUIRED" in language.read_text():
         check_adduser_no_email(b, admin, sid, page_url)
+    # Last: it purges and enables the extension again, which renumbers its modules
+    if b.sql("SELECT 1 FROM phpbb_modules WHERE module_basename LIKE '%adduser%' AND module_mode = 'export'"):
+        check_adduser_export(b, admin, sid)
+
+
+def check_adduser_export(b: Board, admin: requests.Session, sid: str) -> None:
+    """adduser's founder-only Export users to CSV and User export files pages.
+
+    Exports with each filter, reads the saved files, downloads one through the
+    ACP, checks that a non-founder admin is refused, deletes through the
+    confirmation, and checks that purging the extension removes the folder
+    (the extension is enabled again afterwards). Removes its probe users.
+    """
+    store = b.root / "store/phpbbmodders_adduser"
+    modules = dict(b.sql("SELECT module_mode, module_id FROM phpbb_modules WHERE module_basename LIKE '%adduser%' "
+                         "AND module_mode IN ('main', 'export', 'exports')"))
+    export_url = f"{b.base}/adm/index.php?i={modules['export']}&sid={sid}"
+    exports_url = f"{b.base}/adm/index.php?i={modules['exports']}&sid={sid}"
+    admin_id = b.sql("SELECT user_id FROM phpbb_users WHERE username_clean = ?", (b.admin_user.lower(),))[0][0]
+    group_id = str(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'GLOBAL_MODERATORS'")[0][0])
+    saved_birthdays = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'allow_birthdays'")[0][0]
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'allow_birthdays'")
+    b.purge_cache()
+
+    def csv_files() -> list:
+        return sorted(p.name for p in store.glob("users-*.csv")) if store.is_dir() else []
+
+    def export(extra: dict) -> tuple:
+        """Submit the export form; return (page text, new file contents)."""
+        before = set(csv_files())
+        action, fields = form_fields(admin.get(export_url).text, "adduser_export")
+        body = post_back(admin, f"{b.base}/adm", export_url, action,
+                         {**fields, "include_inactive": "0", "group": "0", "export": "Export", **extra})
+        new = sorted(set(csv_files()) - before)
+        return page_text(body), ((store / new[0]).read_text(encoding="utf-8-sig") if len(new) == 1 else "")
+
+    def usernames(contents: str) -> list:
+        return [line.split(",")[0] for line in contents.splitlines()[1:]]
+
+    inactive_id = b.add_user("exportinactive", secrets.token_urlsafe(16))
+    member_id = b.add_user("exportmember", secrets.token_urlsafe(16))
+    try:
+        b.sql("UPDATE phpbb_users SET user_type = 1 WHERE user_id = ?", (inactive_id,))
+        b.sql("UPDATE phpbb_users SET user_birthday = ' 5- 3-1990' WHERE user_id = ?", (member_id,))
+        b.sql("INSERT INTO phpbb_user_group (group_id, user_id, group_leader, user_pending) VALUES (?, ?, 0, 0)",
+              (int(group_id), member_id))
+
+        page = admin.get(export_url).text
+        ok('id="adduser_export"' in page and "form_token" in form_fields(page, "adduser_export")[1],
+           "export: the founder sees the export form with a form token")
+
+        text, contents = export({})
+        lines = contents.splitlines()
+        names = usernames(contents)
+        ok(contents and lines[0] == "username,email,lang,birthday" and "users." in text,
+           "export: a file is saved with the CSV import's columns and the page says how many users")
+        ok(b.admin_user in names and "exportmember" in names and "exportinactive" not in names,
+           "export: active users and founders are in, inactive users are not")
+        ok(not any("[Bot]" in n or n == "Anonymous" for n in names), "export: no bots and no anonymous user")
+        ok("exportmember,exportmember@example.com,en,05-03-1990" in lines,
+           "export: email, language and birthday (DD-MM-YYYY) written")
+        ok(re.search(r"^users-\d{8}-\d{6}-[0-9a-f]{16}\.csv$", csv_files()[0]) and (store / "index.htm").is_file(),
+           "export: file named with a random part, folder has an index.htm")
+
+        _, contents = export({"include_inactive": "1"})
+        ok("exportinactive" in usernames(contents), "export: inactive users included when asked")
+        _, contents = export({"group": group_id})
+        names = usernames(contents)
+        ok("exportmember" in names and "exportinactive" not in names,
+           "export: the group filter keeps only the group's members")
+        text, contents = export({"group": "999999"})
+        ok("does not exist" in text and not contents, "export: an unknown group is refused and nothing is saved")
+        ok(int(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_ADDUSER_EXPORT_CREATED'")[0][0]) >= 3,
+           "export: each export is in the admin log")
+
+        listing = admin.get(exports_url).text
+        links = [html.unescape(u) for u in re.findall(r'href="([^"]*action=download[^"]*)"', listing)]
+        ok(len(links) == len(csv_files()) == 3, "export files: every saved file is listed with a download link")
+        r = admin.get(f"{b.base}/adm/" + links[0].lstrip("./"))
+        first = csv_files()
+        ok(r.headers.get("Content-Type", "").startswith("text/csv")
+           and "attachment" in r.headers.get("Content-Disposition", "")
+           and re.search(r"[0-9a-f]{16}", r.headers.get("Content-Disposition", "")) is None
+           and r.content in [(store / n).read_bytes() for n in first],
+           "export files: download sends the file as an attachment, without the random part in its name")
+        ok(b.sql("SELECT 1 FROM phpbb_log WHERE log_operation = 'LOG_ADDUSER_EXPORT_DOWNLOADED'"),
+           "export files: the download is in the admin log")
+        bad_hash = admin.get(re.sub(r"hash=[^&]+", "hash=0", f"{b.base}/adm/" + links[0].lstrip("./")))
+        traversal = admin.get(re.sub(r"file=[^&]+", "file=..%2F..%2Fconfig.php", f"{b.base}/adm/" + links[0].lstrip("./")))
+        ok(not bad_hash.headers.get("Content-Type", "").startswith("text/csv")
+           and not traversal.headers.get("Content-Type", "").startswith("text/csv")
+           and "dbpasswd" not in traversal.text,
+           "export files: a wrong link hash or a path outside the folder sends nothing")
+        # Not checked here: blocking direct web access to store/ is the web
+        # server's job (.htaccess, nginx rules), and these boards run on php -S
+
+        b.sql("UPDATE phpbb_users SET user_type = 0 WHERE user_id = ?", (admin_id,))
+        try:
+            main_page = admin.get(f"{b.base}/adm/index.php?i={modules['main']}&sid={sid}").text
+            ok("Add users from CSV" in main_page and "Export users to CSV" not in main_page
+               and "User export files" not in main_page,
+               "non-founder admin: the export pages are not in the menu")
+            ok("Only board founders" in page_text(admin.get(exports_url).text)
+               and "Only board founders" in page_text(admin.get(export_url).text)
+               and "attachment" not in admin.get(f"{b.base}/adm/" + links[0].lstrip("./")).headers.get(
+                   "Content-Disposition", ""),
+               "non-founder admin: the pages and the download are refused")
+        finally:
+            b.sql("UPDATE phpbb_users SET user_type = 3 WHERE user_id = ?", (admin_id,))
+
+        def delete(button: dict) -> str:
+            action, fields = form_fields(admin.get(exports_url).text, "adduser_exports")
+            confirm = post_back(admin, f"{b.base}/adm", exports_url, action, {**fields, **button})
+            action, fields = form_fields(confirm, "confirm")
+            ok("cannot be undone" in page_text(confirm), "export files: deleting asks for confirmation first")
+            return page_text(post_back(admin, f"{b.base}/adm", exports_url, action, {**fields, "confirm": "Yes"}))
+
+        target = csv_files()[0]
+        text = delete({"mark[]": target, "delete_marked": "Delete marked"})
+        ok("1 export file was deleted" in text and target not in csv_files() and len(csv_files()) == 2,
+           "export files: Delete marked removes only the marked file")
+        text = delete({"delete_all": "Delete all"})
+        ok("2 export files were deleted" in text and csv_files() == [], "export files: Delete all removes the rest")
+        ok(int(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_ADDUSER_EXPORT_DELETED'")[0][0]) == 3,
+           "export files: each deletion is in the admin log")
+        ok("There are no export files" in page_text(admin.get(exports_url).text), "export files: empty list shown")
+
+        export({})
+        b.cli("extension:disable", "phpbbmodders/adduser")
+        b.cli("extension:purge", "phpbbmodders/adduser")
+        ok(not store.exists(), "purge: the export folder and its files are removed")
+        b.cli("extension:enable", "phpbbmodders/adduser")
+        ok(b.sql("SELECT 1 FROM phpbb_modules WHERE module_basename LIKE '%adduser%' AND module_mode = 'exports'"),
+           "purge: enabling again brings the export pages back")
+    finally:
+        for user_id in (inactive_id, member_id):
+            b.sql("DELETE FROM phpbb_user_group WHERE user_id = ?", (user_id,))
+            b.sql("DELETE FROM phpbb_users WHERE user_id = ?", (user_id,))
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'allow_birthdays'", (saved_birthdays,))
+        b.purge_cache()
 
 
 def check_adduser_no_email(b: Board, admin: requests.Session, sid: str, page_url: str) -> None:
