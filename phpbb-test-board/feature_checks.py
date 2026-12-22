@@ -3202,6 +3202,103 @@ def check_ageverification(b: Board) -> None:
     b.purge_cache()
 
 
+def check_whois(b: Board) -> None:
+    """phpbbmodders/whois: the Who is online Whois link opens the extension's lookup, in the in-page overlay
+    or as a popup; admins get the registry IANA points to, a summary and the Tor row, members get 403, an
+    ended session gets a message; the ACP settings page validates and saves (overlay, map, cache times).
+
+    Needs network access: the lookup really asks IANA and ARIN about 8.8.8.8 (Google's public DNS),
+    ip-api.com for its location and check.torproject.org for the exit list; only stable facts are checked
+    (registry, ASN, host name), not the record's wording. The VPN check is not run (it needs a real
+    ipapi.is key). Restores the settings afterwards.
+    """
+    modules = dict(b.sql("SELECT module_mode, module_id FROM phpbb_modules "
+                         "WHERE module_basename LIKE '%whois%' AND module_mode <> ''"))
+    ok("settings" in modules, "ACP settings module is installed")
+
+    def config(name: str) -> str:
+        rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
+        return str(rows[0][0]) if rows else ""
+
+    def set_config(name: str, value: object) -> None:
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (str(value), name))
+
+    names = ("whois_lookup_overlay", "whois_lookup_map", "whois_lookup_cache_ttl", "whois_lookup_tor_ttl",
+             "whois_lookup_security", "whois_lookup_ipapi_key")
+    start = {name: config(name) for name in names}
+
+    member_pw = secrets.token_urlsafe(12)
+    member_name = f"whoismember{secrets.token_hex(3)}"  # unique, so the check can rerun on a seed board
+    b.add_user(member_name, member_pw)
+    member = requests.Session()
+    member_sid = b.login(member, member_name, member_pw)
+    b.sql("UPDATE phpbb_sessions SET session_ip = '8.8.8.8' WHERE session_id = ?", (member_sid,))
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    route = f"{b.route('whois')}/{member_sid}"
+
+    try:
+        online = admin.get(f"{b.base}/viewonline.php").text
+        ok(route in html.unescape(online), "the Who is online Whois link points to the extension's route")
+        ok("whois_overlay.js" in online and 'id="whois-lookup-overlay"' in online,
+           "the in-page overlay is loaded on Who is online (default on)")
+        ok("whois_overlay.js" not in member.get(f"{b.base}/viewonline.php").text,
+           "members, who see no IP links, don't get the overlay")
+
+        started = time.time()
+        popup = admin.get(f"{b.base}/{route}", timeout=60)
+        first = time.time() - started
+        ok(popup.status_code == 200 and 'class="whois-lookup-line"' in popup.text, "an admin gets the Whois popup")
+        ok("whois_lookup.css" in popup.text, "the popup loads the stylesheet that wraps long lines")
+        ok("<strong>whois.arin.net</strong>" in popup.text, "the lookup asks ARIN, the registry IANA names for 8.8.8.8")
+        ok("Summary" in popup.text and "dns.google" in popup.text, "the summary shows the host name")
+        ok("AS15169" in popup.text, "the summary shows the ASN (from ip-api.com when ARIN's record has none)")
+        ok(re.search(r"Tor exit node:</dt>\s*<dd>No</dd>", popup.text), "the Tor row says No for 8.8.8.8")
+        ok("Location" in popup.text and "View on map" in popup.text, "the popup shows the location box")
+        ok("whois-lookup-map" not in popup.text, "no embedded map by default")
+        ok("phpbbmoddersWhoisLookupClose" in popup.text, "the Close window link also closes the overlay")
+        started = time.time()
+        again = admin.get(f"{b.base}/{route}", timeout=60)
+        ok(again.status_code == 200 and "dns.google" in again.text and time.time() - started < max(first, 1.0),
+           "a repeat lookup comes from the cache and is quicker")
+
+        ok(member.get(f"{b.base}/{route}").status_code == 403, "a member gets 403 from the popup")
+        ended = admin.get(f"{b.base}/{b.route('whois')}/{'0' * 32}")
+        ok(ended.status_code == 200 and "This session has ended" in ended.text, "an ended session gets a message, not an error")
+
+        if "settings" in modules:
+            settings_url = f"{b.base}/adm/index.php?i={modules['settings']}&sid={sid}"
+            page = admin.get(settings_url, timeout=20).text
+            ok('name="whois_lookup_cache_ttl"' in page and 'name="whois_lookup_ipapi_key"' in page, "ACP settings page loads")
+            _, fields = form_fields(page, "acp_whois_lookup")
+            base = {**fields, "whois_lookup_overlay": "0", "whois_lookup_map": "1", "whois_lookup_cache_ttl": "15",
+                    "whois_lookup_tor_ttl": "60", "whois_lookup_security": "0", "whois_lookup_ipapi_key": "",
+                    "submit": "Submit"}
+            body = post_back(admin, f"{b.base}/adm", settings_url, "", {**base, "whois_lookup_tor_ttl": "1"})
+            ok("between 5 and 1440 minutes" in body and config("whois_lookup_tor_ttl") == start["whois_lookup_tor_ttl"],
+               "a Tor list time below 5 minutes is refused and nothing is saved")
+            page = admin.get(settings_url, timeout=20).text
+            _, fields = form_fields(page, "acp_whois_lookup")
+            body = post_back(admin, f"{b.base}/adm", settings_url, "", {**base, **fields, "whois_lookup_security": "1"})
+            ok("Enter an ipapi.is API key" in body and config("whois_lookup_security") == "0",
+               "the VPN check can't be turned on without an API key")
+            page = admin.get(settings_url, timeout=20).text
+            _, fields = form_fields(page, "acp_whois_lookup")
+            body = post_back(admin, f"{b.base}/adm", settings_url, "", {**base, **fields})
+            ok("Whois Lookup settings saved." in body and config("whois_lookup_overlay") == "0"
+               and config("whois_lookup_map") == "1" and config("whois_lookup_cache_ttl") == "15",
+               "ACP saves the overlay, map and cache settings")
+            b.purge_cache()
+            online = admin.get(f"{b.base}/viewonline.php").text
+            ok(route in html.unescape(online) and "whois_overlay.js" not in online,
+               "with the overlay off, the link opens the popup window as before")
+            popup = admin.get(f"{b.base}/{route}", timeout=60).text
+            ok('class="whois-lookup-map"' in popup and "google.com/maps?q=" in popup, "with the map on, the popup embeds it")
+    finally:
+        for name, value in start.items():
+            set_config(name, value)
+        b.purge_cache()
+
 CHECKS = {
     "phpbbmodders/annualstar": check_annualstar,
     "phpbbmodders/ageverification": check_ageverification,
@@ -3238,6 +3335,7 @@ CHECKS = {
     "phpbbmodders/honeypot": check_honeypot,
     "phpbbmodders/adduser": check_adduser,
     "phpbbmodders/sfscompanion": check_sfscompanion,
+    "phpbbmodders/whois": check_whois,
 }
 
 
