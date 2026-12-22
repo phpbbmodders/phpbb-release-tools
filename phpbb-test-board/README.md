@@ -123,7 +123,7 @@ Exercises the main feature of each phpbbmodders extension that has a check. One 
 phpbb-test-board/db-matrix.sh path/to/extension [-b 3.3,master] [-d sqlite,mysql,mariadb,postgres,mssql]
 ```
 
-For each phpBB branch and database, builds a seed-forum board with the extension enabled (bind-mounted from the checkout as it is on disk), runs `feature_checks.py --seed-board` against it, and stops that board's database container. It prints a line per board and a summary. Boards and logs go in `--work-dir` (default `~/.cache/phpbb-release-tools/db-matrix`) and are rebuilt on every run; ports start at `--base-port` (default 8130). Oracle isn't covered: phpBB is dropping it.
+For each phpBB branch and database, builds a seed-forum board with the extension enabled (bind-mounted from the checkout as it is on disk), runs `feature_checks.py --seed-board` against it, and stops that board's database container. It prints a line per board and a summary. Boards and logs go in `--work-dir` (default `~/.local/share/phpbb-release-tools/db-matrix`) and are rebuilt on every run. The work dir must not have `cache` or `template.` in its path: phpBB's error handler hides PHP notices and warnings from files whose path contains either, so the checks would miss them; ports start at `--base-port` (default 8130). Oracle isn't covered: phpBB is dropping it.
 
 An extension that needs another extension enabled first goes after it on the command line. phpbbmodders/titaniatopictransfer needs Titania (phpbb/customisation-db), on phpBB 4.0 only, with a Titania checkout that runs there: `db-matrix.sh -b master path/to/customisation-db path/to/titaniatopictransfer`. Titania has no check of its own, so only its disable/purge/enable round trip runs; the transfer check sets up its own contribution, forum topics and moderator.
 
@@ -193,7 +193,7 @@ Saves PNG screenshots of an extension's or style's pages with [Playwright](https
 ```bash
 phpbb-test-board/db-matrix.sh -b master -d sqlite -P 6927 -k path/to/restorejumpbox
 phpbb-test-board/screenshots.py path/to/restorejumpbox -o path/to/restorejumpbox/docs/images/screenshots \
-  --seed-board ~/.cache/phpbb-release-tools/db-matrix/boards/master-pr6927-sqlite --port 8130
+  --seed-board ~/.local/share/phpbb-release-tools/db-matrix/boards/master-pr6927-sqlite --port 8130
 ```
 
 For example, ProMinoDeux's screenshots:

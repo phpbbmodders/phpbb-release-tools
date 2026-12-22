@@ -21,7 +21,9 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCHES="3.3,master"
 DATABASES="sqlite,mysql,mariadb,postgres,mssql"
-WORK_DIR="$HOME/.cache/phpbb-release-tools/db-matrix"
+# Not under ~/.cache: phpBB hides PHP warnings from files whose path contains
+# "cache" (see the work-dir check below).
+WORK_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/phpbb-release-tools/db-matrix"
 SEED_FORUM="$(cd "$SCRIPT_DIR/../.." && pwd)/seed-forum"
 BASE_PORT=8130
 KEEP=0
@@ -36,7 +38,7 @@ Run each extension's feature checks on every phpBB branch and database.
 Options:
   -b, --branches LIST     phpBB branches, comma-separated (default: 3.3,master)
   -d, --databases LIST    databases, comma-separated (default: sqlite,mysql,mariadb,postgres,mssql)
-  -w, --work-dir DIR      where boards and their configs go (default: ~/.cache/phpbb-release-tools/db-matrix)
+  -w, --work-dir DIR      where boards and their configs go (default: ~/.local/share/phpbb-release-tools/db-matrix)
   -s, --seed-forum DIR    seed-forum checkout (default: seed-forum next to this repository)
   -p, --base-port PORT    first port for the boards; each board gets the next one (default: 8130)
   -P, --phpbb-pull-request N
@@ -76,6 +78,11 @@ if [ ${#EXTENSIONS[@]} -eq 0 ]; then
 fi
 [[ "$BASE_PORT" =~ ^[0-9]+$ ]] || die "--base-port must be a number"
 [ -z "$PHPBB_PULL_REQUEST" ] || [[ "$PHPBB_PULL_REQUEST" =~ ^[1-9][0-9]*$ ]] || die "--phpbb-pull-request must be a pull request number"
+# phpBB's error handler skips PHP notices and warnings from any file whose path
+# contains "cache" or "template.", so a board there would hide them from the checks.
+case "$WORK_DIR" in
+	*cache*|*template.*) die "--work-dir must not contain \"cache\" or \"template.\" in its path: phpBB would hide PHP warnings from the board's files" ;;
+esac
 [ -f "$SEED_FORUM/bin/db-container.py" ] || die "$SEED_FORUM has no board.database support (bin/db-container.py)"
 for ext in "${EXTENSIONS[@]}"; do
 	[ -f "$ext/composer.json" ] || die "$ext has no composer.json"

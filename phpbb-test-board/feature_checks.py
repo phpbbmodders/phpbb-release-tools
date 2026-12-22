@@ -1633,7 +1633,9 @@ def check_contactadmin_acp_gzip(b: Board) -> None:
     ("Content encoding error") instead of an error message. Fetches the
     settings page and the extension's Details page without letting requests
     decode them, and checks that each one is valid gzip with the expected page
-    inside.
+    inside and no PHP warning. Then runs the same checks with the
+    contactadmin_reasons config_text row removed, as found on a board that had
+    lost it, and restores the row afterwards.
     """
     previous = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'gzip_compress'")[0][0]
     b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'gzip_compress'")
@@ -1648,23 +1650,40 @@ def check_contactadmin_acp_gzip(b: Board) -> None:
             "Details page": (f"{b.base}/adm/index.php?i=acp_extensions&mode=main&action=details"
                              f"&ext_name=phpbbmodders%2Fcontactadmin&sid={sid}", "phpbbmodders/contactadmin"),
         }
-        for label, (url, marker) in pages.items():
-            r = admin.get(url, headers={"Accept-Encoding": "gzip"}, stream=True, timeout=60)
-            raw = r.raw.read(decode_content=False)
-            encoding = r.headers.get("Content-Encoding", "")
-            body, problem = "", ""
-            if encoding != "gzip":
-                problem = f"not compressed (Content-Encoding: {encoding or 'none'})"
-            else:
-                try:
-                    body = gzip.decompress(raw).decode("utf-8", "replace")
-                except (OSError, EOFError) as e:
-                    problem = f"broken gzip ({len(raw)} bytes): {e}"
-                if not problem and marker not in body:
-                    problem = f"page incomplete ({len(body)} bytes after decompressing)"
-            ok(not problem and r.status_code == 200 and marker in body,
-               f"ACP {label} with GZip compression on is valid gzip and complete"
-               + (f": {problem}" if problem else ""))
+
+        def check_pages(condition: str) -> None:
+            """Fetch each page compressed and check it decompresses to the complete page."""
+            for label, (url, marker) in pages.items():
+                r = admin.get(url, headers={"Accept-Encoding": "gzip"}, stream=True, timeout=60)
+                raw = r.raw.read(decode_content=False)
+                encoding = r.headers.get("Content-Encoding", "")
+                body, problem = "", ""
+                if encoding != "gzip":
+                    problem = f"not compressed (Content-Encoding: {encoding or 'none'})"
+                else:
+                    try:
+                        body = gzip.decompress(raw).decode("utf-8", "replace")
+                    except (OSError, EOFError) as e:
+                        problem = f"broken gzip ({len(raw)} bytes): {e}"
+                    warning = re.search(r"\[phpBB Debug\][^\n]{0,200}", body)
+                    if not problem and warning:
+                        problem = html.unescape(re.sub(r"<[^>]+>", "", warning.group(0)))
+                    elif not problem and marker not in body:
+                        problem = f"page incomplete ({len(body)} bytes after decompressing)"
+                ok(not problem and r.status_code == 200 and marker in body,
+                   f"ACP {label} with GZip compression on{condition} is valid gzip and complete"
+                   + (f": {problem}" if problem else ""))
+
+        check_pages("")
+        # A board can lack a config_text row the migrations add; the settings
+        # page used to stop with "Undefined array key" there.
+        reasons = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'contactadmin_reasons'")
+        b.sql("DELETE FROM phpbb_config_text WHERE config_name = 'contactadmin_reasons'")
+        try:
+            check_pages(" and no contactadmin_reasons row")
+        finally:
+            b.sql("INSERT INTO phpbb_config_text (config_name, config_value) VALUES ('contactadmin_reasons', ?)",
+                  (reasons[0][0] if reasons else "",))
     finally:
         b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = 'gzip_compress'", (previous,))
         b.purge_cache()
