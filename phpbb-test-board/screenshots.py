@@ -1446,6 +1446,33 @@ def shots_printallposts(board: Board, shoot: Shooter, args: argparse.Namespace) 
     shoot.shot("printallposts-print", f"viewtopic.php?t={topic}&view=printall", selector="#wrap")
 
 
+def shots_lastpostmobile(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/lastpostmobile: the last post line under each forum on a phone.
+
+    Use --seed with seed-forum's bin/seed-standard-fixtures.php for forums
+    with posts and a subforum. Saves the board index's first seeded category (the
+    one after a fresh board's own) on a phone, a forum's subforum list on a phone, and the same index category
+    on a desktop, where the line stays hidden and the Last post column shows.
+    Each shot fails if the line is not shown (phone) or not hidden (desktop).
+    """
+    def expect(shown: bool):
+        def prepare(p) -> None:
+            visible = p.locator(".lastpostmobile").first.is_visible()
+            column = p.locator("ul.topiclist.forums dd.lastpost").first.is_visible()
+            if visible != shown or column == shown:
+                raise RuntimeError(f"last post line visible={visible}, Last post column visible={column}")
+        return prepare
+    parent = board.sql("SELECT parent_id FROM phpbb_forums WHERE parent_id <> 0 AND forum_last_post_id <> 0 "
+                       "AND parent_id IN (SELECT forum_id FROM phpbb_forums WHERE forum_type = 1) "
+                       "ORDER BY parent_id LIMIT 1")
+    seeded_category = ".forabg >> nth=1"
+    shoot.shot("lastpostmobile-index-phone", "index.php", phone=True, selector=seeded_category, prepare=expect(True))
+    if parent:
+        shoot.shot("lastpostmobile-subforums-phone", f"viewforum.php?f={parent[0][0]}", phone=True,
+                   selector=".forabg", prepare=expect(True))
+    shoot.shot("lastpostmobile-index-desktop", "index.php", selector=seeded_category, prepare=expect(False))
+
+
 def shots_quickmodtop(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/quickmodtop: the Quick-mod tools dropdown in the topic page's top action bar.
 
@@ -2213,6 +2240,7 @@ SHOTS = {
     "phpbbmodders/newspage": shots_newspage,
     "phpbbmodders/posteripinviewtopic": shots_posteripinviewtopic,
     "phpbbmodders/printallposts": shots_printallposts,
+    "phpbbmodders/lastpostmobile": shots_lastpostmobile,
     "phpbbmodders/quickmodtop": shots_quickmodtop,
     "phpbbmodders/restorejumpbox": shots_restorejumpbox,
     "phpbbmodders/sfscompanion": shots_sfscompanion,

@@ -677,6 +677,39 @@ def check_quickmodtop(b: Board) -> None:
         ok(body.count('id="quickmod-top"') <= 1, f"{label}: the top dropdown appears at most once")
 
 
+def check_lastpostmobile(b: Board) -> None:
+    """Each forum row with a last post gets a matching phone-width last post line, and its stylesheet loads."""
+    for label, login in (("guest", False), ("administrator", True)):
+        s = requests.Session()
+        if login:
+            b.login(s)
+        body = s.get(f"{b.base}/index.php").text
+        css = re.search(r'href="([^"]*lastpostmobile\.css[^"]*)"', body)
+        ok(css, f"{label}: the index links lastpostmobile.css")
+        if css:
+            href = css.group(1).replace("&amp;", "&")
+            sheet = s.get(href if href.startswith("http") else f"{b.base}/{href.lstrip('./')}")
+            ok(sheet.status_code == 200 and "max-width: 550px" in sheet.text,
+               f"{label}: the stylesheet loads, with prosilver's 550px breakpoint")
+        rows = re.findall(r'(?s)<li class="row">(.*?)</li>', body)
+        with_post = 0
+        for row in rows:
+            dd = re.search(r'(?s)<dd class="lastpost">(.*?)</dd>', row)
+            line = re.search(r'(?s)<dl class="row-item lastpostmobile">(.*?)</dl>', row)
+            stamp = re.search(r'<time datetime="([^"]+)"', dd.group(1)) if dd else None
+            if not stamp:
+                ok(not line, f"{label}: a forum without a last post gets no last post line")
+                continue
+            with_post += 1
+            ok(line, f"{label}: a forum with a last post gets the last post line")
+            if not line:
+                continue
+            links = lambda html: sorted(set(re.findall(r'href="([^"]*#p\d+)"', html)))
+            ok(links(line.group(1)) == links(dd.group(1)) and f'datetime="{stamp.group(1)}"' in line.group(1),
+               f"{label}: the line links the same last post, with the same time, as the Last post column")
+        ok(with_post, f"{label}: the index has at least one forum with a last post")
+
+
 def check_printallposts(b: Board) -> None:
     # A reply, so the topic has two posts, and an image attached to the welcome post
     forum = b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0]
@@ -3057,6 +3090,7 @@ CHECKS = {
     "phpbbmodders/separatebots": check_separatebots,
     "phpbbmodders/posteripinviewtopic": check_posteripinviewtopic,
     "phpbbmodders/printallposts": check_printallposts,
+    "phpbbmodders/lastpostmobile": check_lastpostmobile,
     "phpbbmodders/quickmodtop": check_quickmodtop,
     "phpbbmodders/reassignthumbs": check_reassignthumbs,
     "rmcgirr83/removeextension": check_removeextension,
