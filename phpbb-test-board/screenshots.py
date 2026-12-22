@@ -1446,6 +1446,33 @@ def shots_printallposts(board: Board, shoot: Shooter, args: argparse.Namespace) 
     shoot.shot("printallposts-print", f"viewtopic.php?t={topic}&view=printall", selector="#wrap")
 
 
+def shots_quickmodtop(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/quickmodtop: the Quick-mod tools dropdown in the topic page's top action bar.
+
+    Use --seed with seed-forum's bin/seed-standard-fixtures.php for a topic
+    with replies. Quick-mod tools only show to moderators, so the shots are
+    taken as the admin: the closed bar next to Topic tools, and the dropdown
+    open on a desktop and a phone, cropped to the title, the bar and the
+    first post.
+    """
+    _, topic = busiest_forum_and_topic(board)
+    url = f"viewtopic.php?t={topic}&sid={{sid}}"
+    # Crop to the title, the top bar and the first post
+    crop = "#page-body > .post ~ *:not(.action-bar.bar-top) { display: none; }"
+
+    def top_bar(p) -> None:
+        p.add_style_tag(content=crop)
+
+    def open_quickmod(p) -> None:
+        # Room below the first post, so the open menu isn't cut off
+        p.add_style_tag(content=crop + " #page-body { min-height: 380px; }")
+        p.click("#quickmod-top .dropdown-trigger")
+        p.wait_for_selector("#quickmod-top .dropdown:visible")
+    shoot.shot("quickmodtop-action-bar", url, admin=True, selector=".action-bar.bar-top", prepare=top_bar)
+    shoot.shot("quickmodtop-open", url, admin=True, selector="#page-body", prepare=open_quickmod)
+    shoot.shot("quickmodtop-phone", url, admin=True, phone=True, selector="#page-body", prepare=open_quickmod)
+
+
 # Seeded posts come from 127.0.0.1, which the extension hides; this public DNS
 # server's address is shown instead.
 POSTERIP_EXAMPLE_IP = "8.8.8.8"
@@ -2186,6 +2213,7 @@ SHOTS = {
     "phpbbmodders/newspage": shots_newspage,
     "phpbbmodders/posteripinviewtopic": shots_posteripinviewtopic,
     "phpbbmodders/printallposts": shots_printallposts,
+    "phpbbmodders/quickmodtop": shots_quickmodtop,
     "phpbbmodders/restorejumpbox": shots_restorejumpbox,
     "phpbbmodders/sfscompanion": shots_sfscompanion,
     "phpbbmodders/stopforumspam": shots_stopforumspam,
