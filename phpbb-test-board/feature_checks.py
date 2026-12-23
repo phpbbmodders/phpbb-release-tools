@@ -1726,6 +1726,47 @@ def check_sfscompanion(b: Board) -> None:
     ok("not authorised" in member.get(f"{b.base}/app.php/sfs-companion/finder?u=2").text,
        "a member without m_chk_sfs can't open the lookup page")
 
+    # The IP lookups arrived in SFS Companion 1.2.0
+    if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_cache_ttl'"):
+        check_sfscompanion_lookups(b, admin, page)
+
+
+def check_sfscompanion_lookups(b: Board, admin: requests.Session, page: str) -> None:
+    """The IP lookups settings page and the lookup page behind the ACP IP links (SFS Companion 1.2.0+)."""
+    settings = page + "lookups"
+    body = admin.get(settings).text
+    ok("ip-api.com" in body and "plain HTTP" in body and "stopforumspam.com/privacy" in body,
+       "IP lookups: the privacy box names each service")
+    action, fields = form_fields(body, "acp_sfs_lookups")
+    form = {**fields, "sfsc_lookup_whois": "1", "sfsc_lookup_hostname": "1", "sfsc_lookup_location": "1",
+            "sfsc_lookup_tor": "1", "sfsc_lookup_sfs_ip": "1", "sfsc_lookup_vpn": "0",
+            "sfsc_lookup_location_key": "", "sfsc_lookup_vpn_key": "", "sfsc_lookup_cache_ttl": "30",
+            "sfsc_lookup_tor_ttl": "45", "submit": "Submit"}
+    post_back(admin, f"{b.base}/adm", settings, action, form)
+    saved = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN "
+                       "('sfsc_lookup_cache_ttl', 'sfsc_lookup_tor_ttl', 'sfsc_lookup_vpn')"))
+    ok(saved == {"sfsc_lookup_cache_ttl": "30", "sfsc_lookup_tor_ttl": "45", "sfsc_lookup_vpn": "0"},
+       "IP lookups: settings saved")
+    action, fields = form_fields(admin.get(settings).text, "acp_sfs_lookups")
+    bad = post_back(admin, f"{b.base}/adm", settings, action, {**form, **fields, "sfsc_lookup_vpn_key": "<x>"})
+    ok("valid key" in bad and b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_vpn_key'")
+       in ([("",)], []), "IP lookups: a malformed key is refused")
+
+    private = admin.get(page + "blocks&whois=true&ip=10.0.0.5").text
+    ok("10.0.0.5" in private and "Private or reserved address" in private and "Whois record" not in private,
+       "lookup page: a private address is not sent anywhere")
+    ok("valid IP address" in admin.get(page + "blocks&whois=true&ip=not-an-ip").text,
+       "lookup page: an invalid address is refused")
+
+    # A real lookup of a well-known public address (registries, ip-api.com, Stop Forum Spam)
+    public = admin.get(page + "scan&whois=true&ip=8.8.8.8", timeout=90).text
+    ok("whois.arin.net" in public and "Whois record" in public, "lookup page: the record comes from ARIN")
+    ok("AS15169" in public and "Google" in public, "lookup page: summary shows the ASN and organisation")
+    ok("United States" in public, "lookup page: location from ip-api.com")
+    ok("Couldn" not in public, "lookup page: no lookup failed")
+    names = [f.name for f in (b.root / "cache/production").glob("*sfsc_lookup*")]
+    ok(names and not any("8.8.8.8" in n for n in names), "lookup answers are cached under hashed names")
+
 
 def check_contactadmin(b: Board) -> None:
     def nav_links(html: str) -> tuple:
