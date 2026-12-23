@@ -1729,6 +1729,77 @@ def check_sfscompanion(b: Board) -> None:
     # The IP lookups arrived in SFS Companion 1.2.0
     if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_cache_ttl'"):
         check_sfscompanion_lookups(b, admin, page)
+    # The Who is online lookup arrived later in 1.2.0
+    if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_overlay'"):
+        check_sfscompanion_viewonline(b, admin, page)
+
+
+# Every field of SFS Companion's IP lookups form at its default; form_fields() only returns hidden fields,
+# and a radio button left out of a post is saved as "No"
+SFSC_LOOKUP_FORM = {"sfsc_lookup_whois": "1", "sfsc_lookup_hostname": "1", "sfsc_lookup_location": "1",
+                    "sfsc_lookup_tor": "1", "sfsc_lookup_sfs_ip": "1", "sfsc_lookup_vpn": "0",
+                    "sfsc_lookup_location_key": "", "sfsc_lookup_vpn_key": "", "sfsc_lookup_cache_ttl": "60",
+                    "sfsc_lookup_tor_ttl": "30", "sfsc_lookup_overlay": "1", "sfsc_lookup_map": "0",
+                    "submit": "Submit"}
+
+
+def check_sfscompanion_viewonline(b: Board, admin: requests.Session, page: str) -> None:
+    """The Who is online Whois link opens SFS Companion's IP lookup, in the overlay or as a popup (1.2.0+).
+
+    A member's session is moved to 8.8.8.8 (Google's public DNS), so the lookup really asks the registries,
+    ip-api.com and Stop Forum Spam; only stable facts are checked. Restores the overlay and map settings.
+    """
+    def config(name: str) -> str:
+        rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
+        return str(rows[0][0]) if rows else ""
+
+    start = {name: config(name) for name in ("sfsc_lookup_overlay", "sfsc_lookup_map")}
+    member_pw = secrets.token_urlsafe(12)
+    member_name = f"sfsclookup{secrets.token_hex(3)}"  # unique, so the check can rerun on a seed board
+    b.add_user(member_name, member_pw)
+    member = requests.Session()
+    member_sid = b.login(member, member_name, member_pw)
+    b.sql("UPDATE phpbb_sessions SET session_ip = '8.8.8.8' WHERE session_id = ?", (member_sid,))
+    route = f"{b.route('sfs-companion/lookup')}/{member_sid}"
+
+    try:
+        online = admin.get(f"{b.base}/viewonline.php").text
+        ok(route in html.unescape(online), "Who is online: the Whois link points to the IP lookup")
+        ok("sfsc_lookup_overlay.js" in online and 'id="sfsc-lookup-overlay"' in online,
+           "Who is online: the overlay is loaded (default on)")
+        ok("sfsc_lookup_overlay.js" not in member.get(f"{b.base}/viewonline.php").text,
+           "Who is online: members, who see no IP links, don't get the overlay")
+
+        popup = admin.get(f"{b.base}/{route}", timeout=90)
+        ok(popup.status_code == 200 and "IP lookup: 8.8.8.8" in popup.text, "IP lookup page: an admin gets it")
+        ok("<strong>whois.arin.net</strong>" in popup.text and "AS15169" in popup.text and "dns.google" in popup.text,
+           "IP lookup page: ARIN record, ASN and host name")
+        ok("sfsc_lookup.css" in popup.text and "phpbbmoddersSfscLookupClose" in popup.text,
+           "IP lookup page: loads its stylesheet, and Close window also closes the overlay")
+        ok("View the location on a map" in popup.text and "sfsc-lookup-map" not in popup.text,
+           "IP lookup page: a map link, but no embedded map by default")
+        ok("Couldn" not in popup.text, "IP lookup page: no lookup failed")
+        ok(member.get(f"{b.base}/{route}").status_code == 403, "IP lookup page: a member gets 403")
+        ended = admin.get(f"{b.base}/{b.route('sfs-companion/lookup')}/{'0' * 32}")
+        ok(ended.status_code == 200 and "no longer online" in ended.text, "IP lookup page: an ended session gets a message")
+        ok(admin.get(f"{b.base}/{b.route('sfs-companion/lookup')}/8.8.8.8").status_code == 404,
+           "IP lookup page: a raw address in the URL is not accepted")
+
+        settings = page + "lookups"
+        action, fields = form_fields(admin.get(settings).text, "acp_sfs_lookups")
+        post_back(admin, f"{b.base}/adm", settings, action,
+                  {**fields, **SFSC_LOOKUP_FORM, "sfsc_lookup_overlay": "0", "sfsc_lookup_map": "1"})
+        ok(config("sfsc_lookup_overlay") == "0" and config("sfsc_lookup_map") == "1", "IP lookups: overlay and map saved")
+        b.purge_cache()
+        online = admin.get(f"{b.base}/viewonline.php").text
+        ok(route in html.unescape(online) and "sfsc_lookup_overlay.js" not in online,
+           "Who is online: with the overlay off, the link opens the popup window as before")
+        ok("sfsc-lookup-map" in admin.get(f"{b.base}/{route}", timeout=90).text,
+           "IP lookup page: the embedded map shows when it is turned on")
+    finally:
+        for name, value in start.items():
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
 
 
 def check_sfscompanion_lookups(b: Board, admin: requests.Session, page: str) -> None:
@@ -1738,10 +1809,7 @@ def check_sfscompanion_lookups(b: Board, admin: requests.Session, page: str) -> 
     ok("ip-api.com" in body and "plain HTTP" in body and "stopforumspam.com/privacy" in body,
        "IP lookups: the privacy box names each service")
     action, fields = form_fields(body, "acp_sfs_lookups")
-    form = {**fields, "sfsc_lookup_whois": "1", "sfsc_lookup_hostname": "1", "sfsc_lookup_location": "1",
-            "sfsc_lookup_tor": "1", "sfsc_lookup_sfs_ip": "1", "sfsc_lookup_vpn": "0",
-            "sfsc_lookup_location_key": "", "sfsc_lookup_vpn_key": "", "sfsc_lookup_cache_ttl": "30",
-            "sfsc_lookup_tor_ttl": "45", "submit": "Submit"}
+    form = {**fields, **SFSC_LOOKUP_FORM, "sfsc_lookup_cache_ttl": "30", "sfsc_lookup_tor_ttl": "45"}
     post_back(admin, f"{b.base}/adm", settings, action, form)
     saved = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN "
                        "('sfsc_lookup_cache_ttl', 'sfsc_lookup_tor_ttl', 'sfsc_lookup_vpn')"))
