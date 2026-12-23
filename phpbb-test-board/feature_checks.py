@@ -1623,6 +1623,37 @@ def check_adduser_csv(b: Board, admin: requests.Session, sid: str) -> None:
         b.purge_cache()
 
 
+def check_stopforumspam(b: Board) -> None:
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    page = f"{b.base}/adm/index.php?i=-phpbbmodders-stopforumspam-acp-stopforumspam_module&mode=settings&sid={sid}"
+    settings = admin.get(page).text
+    ok("board’s own Stop Forum Spam checks" in settings, "settings: the switch explains it covers the board's own checks")
+    companion = b.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'phpbbmodders/sfscompanion'")
+    if not companion or str(companion[0][0]) != "1":
+        ok("SFS Companion is installed" not in settings, "settings: no SFS Companion note without SFS Companion")
+        return
+
+    ok("SFS Companion is installed" in settings, "settings: SFS Companion note shown while SFS Companion is enabled")
+    # With the board's own checks off, SFS Companion must still reach Stop Forum Spam
+    # through this extension's API service (a query only; nothing is reported)
+    b.php("$config->set('allow_sfs', 0);", check=True)
+    try:
+        ok("SFS Companion is installed" in admin.get(page).text, "settings: note still shown with the switch off")
+        answer = b.php("$r = $phpbb_container->get('phpbbmodders.sfscompanion.core.functions')"
+                       "->check_stopforumspam('', '8.8.8.8', ''); echo json_encode($r);", check=True)
+        ok('"ip":' in answer, "SFS Companion still queries Stop Forum Spam with the switch off")
+    finally:
+        b.php("$config->set('allow_sfs', 1);", check=True)
+
+    out = b.cli("extension:disable", "phpbbmodders/sfscompanion")
+    try:
+        ok("Successfully" in out and "SFS Companion is installed" not in admin.get(page).text,
+           "settings: note gone once SFS Companion is disabled")
+    finally:
+        b.cli("extension:enable", "phpbbmodders/sfscompanion")
+
+
 def check_sfscompanion(b: Board) -> None:
     # Log entries in the shape rmcgirr83/stopforumspam writes them, plus one
     # unrelated admin entry that neither log page may show.
@@ -1646,12 +1677,36 @@ def check_sfscompanion(b: Board) -> None:
     action, fields = form_fields(blocks, "sfs_log")
     body = post_back(admin, f"{b.base}/adm", page + "blocks", action, {**fields, "delall": "Delete all"})
     action, fields = form_fields(body, "confirm")
-    ok("confirm_uid" in fields, "Delete all asks for confirmation")
+    # phpBB 3.3.20 replaced confirm_uid with a signed confirm_token
+    ok("confirm_uid" in fields or "confirm_token" in fields, "Delete all asks for confirmation")
     post_back(admin, f"{b.base}/adm", page + "blocks", action, {**fields, "delall": "1", "confirm": "Yes"})
     ops = [r[0] for r in b.sql("SELECT log_operation FROM phpbb_log")]
     ok("LOG_SFS_MESSAGE" not in ops and "LOG_SFS_DOWN" in ops and "LOG_CONFIG_SETTINGS" in ops,
        "Delete all removed only the spam block entries")
     ok("LOG_CLEAR_SFS_BLOCKS" in ops, "the deletion was logged")
+
+    # Clearing the honeypot trip log, logged through phpBB's log service (add_log() is gone in phpBB 4.0)
+    # Every TEXT column is given a value: MySQL's strict mode has no default for them
+    b.sql("INSERT INTO phpbb_sfsc_honeypot_trips (trip_time, trip_form, trip_reason, username, user_ip, excerpt) "
+          "VALUES (?, 'register', 'field', 'probe-trip', '192.0.2.44', '')", (int(time.time()),))
+    trips_page = page + "honeypot_trips"
+    action, fields = form_fields(admin.get(trips_page).text, "sfs_honeypot_trips")
+    body = post_back(admin, f"{b.base}/adm", trips_page, action, {**fields, "delall": "Delete all"})
+    action, fields = form_fields(body, "confirm")
+    post_back(admin, f"{b.base}/adm", trips_page, action, {**fields, "delall": "1", "confirm": "Yes"})
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_sfsc_honeypot_trips") == [("0",)] or
+       b.sql("SELECT COUNT(*) FROM phpbb_sfsc_honeypot_trips") == [(0,)], "honeypot trips: Delete all emptied the log")
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_SFSC_HP_TRIPS_CLEARED'") in ([("1",)], [(1,)]),
+       "honeypot trips: the deletion was logged")
+
+    # Ban and delete a confirmed spammer (no report is sent to Stop Forum Spam)
+    spam_id = b.add_user("sfsprobespam", secrets.token_urlsafe(12))
+    out = b.php(f"var_dump($phpbb_container->get('phpbbmodders.sfscompanion.core.functions')"
+                f"->ban_and_delete({spam_id}, 'sfsprobespam', '192.0.2.45', 'sfsprobespam@example.com'));", check=True)
+    ok("bool(true)" in out and not b.sql("SELECT user_id FROM phpbb_users WHERE user_id = ?", (spam_id,)),
+       "ban and delete removed the account")
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_USER_DELETED' AND log_data LIKE ?",
+             ("%sfsprobespam%",)) in ([("1",)], [(1,)]), "ban and delete was logged")
 
     settings = page + "settings"
     action, fields = form_fields(admin.get(settings).text, "acp_sfs_settings")
@@ -3334,6 +3389,7 @@ CHECKS = {
     "phpbbstudio/tlink": check_tlink,
     "phpbbmodders/honeypot": check_honeypot,
     "phpbbmodders/adduser": check_adduser,
+    "phpbbmodders/stopforumspam": check_stopforumspam,
     "phpbbmodders/sfscompanion": check_sfscompanion,
     "phpbbmodders/whois": check_whois,
 }
