@@ -905,8 +905,9 @@ def shots_groupwarn(board: Board, shoot: Shooter, args: argparse.Namespace) -> N
 def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/sfscompanion: its ACP logs and settings, and the profile link.
 
-    Needs --with phpbbmodders/stopforumspam; use --seed. The lookup and scan
-    pages are left out because opening them queries stopforumspam.com.
+    Needs --with phpbbmodders/stopforumspam; use --seed. The scan page is
+    left out because it sends the board's users to stopforumspam.com; the IP
+    lookup page (1.2.0+) is shot for 8.8.8.8, Google's public DNS address.
     """
     enable_stopforumspam(board)
     # Example log entries in the shape phpbbmodders/stopforumspam writes them:
@@ -946,6 +947,9 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
     if board.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'phpbb_sfsc_honeypot_trips'"):
         shoot.shot("sfscompanion-acp-honeypot", page + "honeypot", admin=True, full_page=True)
         shoot.shot("sfscompanion-acp-honeypot-trips", page + "honeypot_trips", admin=True)
+    if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_cache_ttl'"):
+        shoot.shot("sfscompanion-acp-lookups", page + "lookups", admin=True, full_page=True)
+        shoot.shot("sfscompanion-acp-lookup", page + "blocks&whois=true&ip=8.8.8.8", admin=True)
     member = board.sql("SELECT user_id FROM phpbb_users WHERE user_type = 0 AND user_id <> 2 "
                        "ORDER BY user_posts DESC, user_id LIMIT 1")
     member_id = member[0][0] if member else 2
