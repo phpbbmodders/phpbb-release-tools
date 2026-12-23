@@ -1685,6 +1685,29 @@ def check_sfscompanion(b: Board) -> None:
        "Delete all removed only the spam block entries")
     ok("LOG_CLEAR_SFS_BLOCKS" in ops, "the deletion was logged")
 
+    # Clearing the honeypot trip log, logged through phpBB's log service (add_log() is gone in phpBB 4.0)
+    # Every TEXT column is given a value: MySQL's strict mode has no default for them
+    b.sql("INSERT INTO phpbb_sfsc_honeypot_trips (trip_time, trip_form, trip_reason, username, user_ip, excerpt) "
+          "VALUES (?, 'register', 'field', 'probe-trip', '192.0.2.44', '')", (int(time.time()),))
+    trips_page = page + "honeypot_trips"
+    action, fields = form_fields(admin.get(trips_page).text, "sfs_honeypot_trips")
+    body = post_back(admin, f"{b.base}/adm", trips_page, action, {**fields, "delall": "Delete all"})
+    action, fields = form_fields(body, "confirm")
+    post_back(admin, f"{b.base}/adm", trips_page, action, {**fields, "delall": "1", "confirm": "Yes"})
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_sfsc_honeypot_trips") == [("0",)] or
+       b.sql("SELECT COUNT(*) FROM phpbb_sfsc_honeypot_trips") == [(0,)], "honeypot trips: Delete all emptied the log")
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_SFSC_HP_TRIPS_CLEARED'") in ([("1",)], [(1,)]),
+       "honeypot trips: the deletion was logged")
+
+    # Ban and delete a confirmed spammer (no report is sent to Stop Forum Spam)
+    spam_id = b.add_user("sfsprobespam", secrets.token_urlsafe(12))
+    out = b.php(f"var_dump($phpbb_container->get('phpbbmodders.sfscompanion.core.functions')"
+                f"->ban_and_delete({spam_id}, 'sfsprobespam', '192.0.2.45', 'sfsprobespam@example.com'));", check=True)
+    ok("bool(true)" in out and not b.sql("SELECT user_id FROM phpbb_users WHERE user_id = ?", (spam_id,)),
+       "ban and delete removed the account")
+    ok(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_USER_DELETED' AND log_data LIKE ?",
+             ("%sfsprobespam%",)) in ([("1",)], [(1,)]), "ban and delete was logged")
+
     settings = page + "settings"
     action, fields = form_fields(admin.get(settings).text, "acp_sfs_settings")
     post_back(admin, f"{b.base}/adm", settings, action, {**fields, "sfsc_expire_days": "7", "submit": "Submit"})
