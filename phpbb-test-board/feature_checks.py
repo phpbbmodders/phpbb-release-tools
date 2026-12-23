@@ -1623,6 +1623,37 @@ def check_adduser_csv(b: Board, admin: requests.Session, sid: str) -> None:
         b.purge_cache()
 
 
+def check_stopforumspam(b: Board) -> None:
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    page = f"{b.base}/adm/index.php?i=-phpbbmodders-stopforumspam-acp-stopforumspam_module&mode=settings&sid={sid}"
+    settings = admin.get(page).text
+    ok("board’s own Stop Forum Spam checks" in settings, "settings: the switch explains it covers the board's own checks")
+    companion = b.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'phpbbmodders/sfscompanion'")
+    if not companion or str(companion[0][0]) != "1":
+        ok("SFS Companion is installed" not in settings, "settings: no SFS Companion note without SFS Companion")
+        return
+
+    ok("SFS Companion is installed" in settings, "settings: SFS Companion note shown while SFS Companion is enabled")
+    # With the board's own checks off, SFS Companion must still reach Stop Forum Spam
+    # through this extension's API service (a query only; nothing is reported)
+    b.php("$config->set('allow_sfs', 0);", check=True)
+    try:
+        ok("SFS Companion is installed" in admin.get(page).text, "settings: note still shown with the switch off")
+        answer = b.php("$r = $phpbb_container->get('phpbbmodders.sfscompanion.core.functions')"
+                       "->check_stopforumspam('', '8.8.8.8', ''); echo json_encode($r);", check=True)
+        ok('"ip":' in answer, "SFS Companion still queries Stop Forum Spam with the switch off")
+    finally:
+        b.php("$config->set('allow_sfs', 1);", check=True)
+
+    out = b.cli("extension:disable", "phpbbmodders/sfscompanion")
+    try:
+        ok("Successfully" in out and "SFS Companion is installed" not in admin.get(page).text,
+           "settings: note gone once SFS Companion is disabled")
+    finally:
+        b.cli("extension:enable", "phpbbmodders/sfscompanion")
+
+
 def check_sfscompanion(b: Board) -> None:
     # Log entries in the shape rmcgirr83/stopforumspam writes them, plus one
     # unrelated admin entry that neither log page may show.
@@ -1646,7 +1677,8 @@ def check_sfscompanion(b: Board) -> None:
     action, fields = form_fields(blocks, "sfs_log")
     body = post_back(admin, f"{b.base}/adm", page + "blocks", action, {**fields, "delall": "Delete all"})
     action, fields = form_fields(body, "confirm")
-    ok("confirm_uid" in fields, "Delete all asks for confirmation")
+    # phpBB 3.3.20 replaced confirm_uid with a signed confirm_token
+    ok("confirm_uid" in fields or "confirm_token" in fields, "Delete all asks for confirmation")
     post_back(admin, f"{b.base}/adm", page + "blocks", action, {**fields, "delall": "1", "confirm": "Yes"})
     ops = [r[0] for r in b.sql("SELECT log_operation FROM phpbb_log")]
     ok("LOG_SFS_MESSAGE" not in ops and "LOG_SFS_DOWN" in ops and "LOG_CONFIG_SETTINGS" in ops,
@@ -3334,6 +3366,7 @@ CHECKS = {
     "phpbbstudio/tlink": check_tlink,
     "phpbbmodders/honeypot": check_honeypot,
     "phpbbmodders/adduser": check_adduser,
+    "phpbbmodders/stopforumspam": check_stopforumspam,
     "phpbbmodders/sfscompanion": check_sfscompanion,
     "phpbbmodders/whois": check_whois,
 }
