@@ -1744,6 +1744,17 @@ def check_stopforumspam_log_form(b: Board, admin: requests.Session, sid: str) ->
                 "contact_subject": "sfs form probe", "message": "sfs form probe text", "submit": "Submit"})
             ok("sent successfully" not in page, "Contact Admin's form refuses a listed email")
             ok("Form: Contact Admin" in logged(f"sfsf-ca-{tag}"), "log: the blocked Contact Admin message names its form")
+            # With the Contact Admin check turned off, the same message goes through
+            # (on phpBB 4.0 this setting used to have no effect)
+            set_config(sfs_contactadmin=0)
+            b.purge_cache()
+            g = requests.Session()
+            action, fields = form_fields(g.get(url).text, "postform")
+            page = post_back(g, b.base, url, action, {
+                **fields, "username": f"sfsf-ca-off-{tag}", "email": "a@a.com", "email_confirm": "a@a.com",
+                "contact_subject": "sfs form probe", "message": "sfs form probe text", "submit": "Submit"})
+            ok("sent successfully" in page and not logged(f"sfsf-ca-off-{tag}"),
+               "Contact Admin's form isn't checked while that setting is off")
         else:
             g = requests.Session()
             url = f"{b.base}/memberlist.php?mode=contactadmin"
