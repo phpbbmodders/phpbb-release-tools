@@ -2010,6 +2010,7 @@ def check_sfscompanion(b: Board) -> None:
        "ban and delete removed the account")
     ok(b.sql("SELECT COUNT(*) FROM phpbb_log WHERE log_operation = 'LOG_USER_DELETED' AND log_data LIKE ?",
              ("%sfsprobespam%",)) in ([("1",)], [(1,)]), "ban and delete was logged")
+    check_sfscompanion_bans(b, admin, page)
 
     settings = page + "settings"
     action, fields = form_fields(admin.get(settings).text, "acp_sfs_settings")
@@ -2040,6 +2041,59 @@ def check_sfscompanion(b: Board) -> None:
         check_sfscompanion_mcp(b, admin, page)
         check_sfscompanion_mcpipinfo_copy(b)
         check_sfscompanion_mark_all(b, admin, page)
+
+
+def sfsc_ip_bans(b: Board, ip: str) -> list:
+    """Return (reason, reason shown) of the bans on an IP, from phpBB 4.0's bans table or 3.3's banlist."""
+    if b.php("echo defined('BANS_TABLE') ? 'yes' : 'no';").strip().endswith("yes"):
+        return b.sql("SELECT ban_reason, ban_reason_display FROM phpbb_bans WHERE ban_mode = 'ip' AND ban_item = ?", (ip,))
+    return b.sql("SELECT ban_reason, ban_give_reason FROM phpbb_banlist WHERE ban_ip = ?", (ip,))
+
+
+def check_sfscompanion_bans(b: Board, admin: requests.Session, page: str) -> None:
+    """Bans on phpBB 3.3 and 4.0 (4.0 replaced the banlist table and dropped an argument of
+    user_ban()): ban and delete's IP ban carries the "Spam" reason; enough honeypot trips from one
+    IP ban it with the automatic-ban reason; the honeypot settings page counts and deletes those
+    bans and leaves others alone. Trips come from documentation addresses, never the board's own."""
+    spam_ip, trip_ip = "192.0.2.45", "192.0.2.77"
+    ok(sfsc_ip_bans(b, spam_ip) == [("Spam", "Spam")], "ban and delete: the IP ban has the Spam reason")
+
+    names = ("sfsc_hp_enabled", "sfsc_hp_ban_threshold", "sfsc_hp_ban_window_hours", "sfsc_hp_ban_days",
+             "sfsc_hp_ban_match", "sfsc_hp_ban_all_reasons")
+    saved = {k: v for k, v in b.sql("SELECT config_name, config_value FROM phpbb_config WHERE "
+                                     + " OR ".join("config_name = ?" for _ in names), names)}
+    settings_url = page + "honeypot"
+    try:
+        b.php("$config->set('sfsc_hp_enabled', 1); $config->set('sfsc_hp_ban_threshold', 2);"
+              "$config->set('sfsc_hp_ban_window_hours', 24); $config->set('sfsc_hp_ban_days', 1);"
+              "$config->set('sfsc_hp_ban_match', 0); $config->set('sfsc_hp_ban_all_reasons', 0);", check=True)
+        # Two hidden-field trips from the same documentation address, through the listener's own logging
+        out = b.php(f"$user->ip = '{trip_ip}';"
+                    "$listener = $phpbb_container->get('phpbbmodders.sfscompanion.honeypot_listener');"
+                    "$log = new ReflectionMethod($listener, 'log_trip'); $log->setAccessible(true);"
+                    "for ($i = 0; $i < 2; $i++) { $log->invoke($listener, 'register', 'field', ANONYMOUS, "
+                    "'sfscbanprobe', 'sfscbanprobe@example.com', '', ''); } echo 'logged';", check=True)
+        ok("logged" in out and sfsc_ip_bans(b, trip_ip) == [("SFS Companion honeypot auto-ban", "")],
+           "honeypot: enough trips from one IP ban it, with the automatic-ban reason and no reason shown")
+
+        settings = admin.get(settings_url).text
+        count = re.search(r"Active automatic bans:\s*<strong>(\d+)</strong>", settings)
+        ok(count and count.group(1) == "1", "honeypot settings: the page loads and counts the automatic ban")
+        action, fields = form_fields(settings, "acp_sfs_honeypot")
+        body = post_back(admin, f"{b.base}/adm", settings_url, action, {**fields, "delete_auto_bans": "Delete"})
+        action, fields = form_fields(body, "confirm")
+        post_back(admin, f"{b.base}/adm", settings_url, action, {**fields, "delete_auto_bans": "1", "confirm": "Yes"})
+        ok(not sfsc_ip_bans(b, trip_ip) and sfsc_ip_bans(b, spam_ip),
+           "honeypot settings: Delete automatic bans removed only the honeypot's ban")
+    finally:
+        b.php("".join(f"$config->set('{k}', {json.dumps(v)});" for k, v in saved.items()), check=True)
+        b.sql("DELETE FROM phpbb_sfsc_honeypot_trips WHERE username = 'sfscbanprobe'")
+        b.php(f"if (!function_exists('user_unban')) include($phpbb_root_path . 'includes/functions_user.php');"
+              f"$table = defined('BANS_TABLE') ? BANS_TABLE : BANLIST_TABLE;"
+              f"$col = defined('BANS_TABLE') ? 'ban_item' : 'ban_ip';"
+              f"$r = $db->sql_query('SELECT ban_id FROM ' . $table . ' WHERE ' . $db->sql_in_set($col, ['{spam_ip}', '{trip_ip}']));"
+              f"$ids = array_column($db->sql_fetchrowset($r), 'ban_id'); if ($ids) user_unban('ip', $ids);", check=True)
+        b.purge_cache()
 
 
 # Every field of SFS Companion's IP lookups form at its default; form_fields() only returns hidden fields,
