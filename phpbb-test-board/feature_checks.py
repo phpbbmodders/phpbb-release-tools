@@ -1629,6 +1629,9 @@ def check_stopforumspam(b: Board) -> None:
     page = f"{b.base}/adm/index.php?i=-phpbbmodders-stopforumspam-acp-stopforumspam_module&mode=settings&sid={sid}"
     settings = admin.get(page).text
     ok("board’s own Stop Forum Spam checks" in settings, "settings: the switch explains it covers the board's own checks")
+    lang = b.root / "ext/phpbbmodders/stopforumspam/language/en/stopforumspam.php"
+    if "'SFS_FORM'" in lang.read_text(encoding="utf-8"):
+        check_stopforumspam_log_form(b, admin, sid)
     companion = b.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'phpbbmodders/sfscompanion'")
     if not companion or str(companion[0][0]) != "1":
         ok("SFS Companion is installed" not in settings, "settings: no SFS Companion note without SFS Companion")
@@ -1655,6 +1658,120 @@ def check_stopforumspam(b: Board) -> None:
            "settings: note gone once SFS Companion is disabled")
     finally:
         b.cli("extension:enable", "phpbbmodders/sfscompanion")
+
+
+def check_stopforumspam_log_form(b: Board, admin: requests.Session, sid: str) -> None:
+    """Blocked attempts name their form in the log (1.7.0+): registration, guest post, and
+    Contact Admin's form when that extension is enabled, phpBB's contact page otherwise (Contact
+    Admin turns that page off). An entry logged before the form was added still shows correctly.
+
+    Uses a live Stop Forum Spam answer: a@a.com is blacklisted (frequency 255).
+    Bans are turned off so the board's own address is never banned; everything
+    changed is put back afterwards.
+    """
+    names = ("sfs_log_message", "sfs_ban_ip", "sfs_fake_redirect_spammers", "sfs_threshold", "sfs_contactadmin",
+             "enable_confirm", "enable_post_confirm", "email_check_mx", "email_enable", "contact_admin_form_enable",
+             "flood_interval", "require_activation", "sfsc_hp_enabled", "contactadmin_method", "contactadmin_confirm")
+    saved = {k: v for k, v in b.sql("SELECT config_name, config_value FROM phpbb_config WHERE "
+                                     + " OR ".join("config_name = ?" for _ in names), names)}
+    forum = int(b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0])
+    guests = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'GUESTS'")[0][0])
+    guest_acl = b.sql("SELECT auth_option_id, auth_role_id, auth_setting FROM phpbb_acl_groups "
+                      "WHERE group_id = ? AND forum_id = ?", (guests, forum))
+    tag = secrets.token_hex(4)
+    old_name = f"sfsf-old-{tag}"
+
+    def set_config(**values: object) -> None:
+        b.php("".join(f"$config->set('{k}', {json.dumps(str(v))});" for k, v in values.items()), check=True)
+
+    def logged(name: str) -> str:
+        rows = b.sql("SELECT log_data FROM phpbb_log WHERE log_operation = 'LOG_SFS_MESSAGE' AND log_data LIKE ?",
+                     (f"%{name}%",))
+        return rows[0][0] if rows else ""
+
+    try:
+        changes = dict(sfs_log_message=1, sfs_ban_ip=0, sfs_fake_redirect_spammers=0, sfs_threshold=5,
+                       enable_confirm=0, enable_post_confirm=0, email_check_mx=0, email_enable=1,
+                       contact_admin_form_enable=1, flood_interval=0, require_activation=0)
+        if "sfsc_hp_enabled" in saved:
+            changes["sfsc_hp_enabled"] = 0  # SFS Companion's honeypot would catch the scripted forms first
+        set_config(**changes)
+        opts = {name: oid for oid, name in b.sql("SELECT auth_option_id, auth_option FROM phpbb_acl_options "
+                                                 "WHERE auth_option IN ('f_list', 'f_read', 'f_post', 'f_noapprove') "
+                                                 "AND is_local = 1")}
+        b.sql("DELETE FROM phpbb_acl_groups WHERE group_id = ? AND forum_id = ?", (guests, forum))
+        for oid in opts.values():
+            b.sql("INSERT INTO phpbb_acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "VALUES (?, ?, ?, 0, 1)", (guests, forum, oid))
+        b.php("$auth->acl_clear_prefetch();", check=True)
+        b.purge_cache()
+
+        # Registration
+        g = requests.Session()
+        _, fields = form_fields(g.get(f"{b.base}/ucp.php?mode=register").text, "agreement")
+        time.sleep(1.1)
+        page = g.post(f"{b.base}/ucp.php?mode=register", data={**fields, "agreed": "I agree to these terms"}).text
+        action, fields = form_fields(page, "register")
+        time.sleep(6)
+        page = g.post(f"{b.base}/" + action.lstrip("./"), data={
+            **fields, "username": f"sfsf-reg-{tag}", "email": "a@a.com", "new_password": "Probe-pw-12345",
+            "password_confirm": "Probe-pw-12345", "lang": "en", "tz": "UTC", "submit": "Submit"}).text
+        ok("stopforumspam.com/removal" in page and not b.sql("SELECT 1 FROM phpbb_users WHERE username = ?",
+                                                             (f"sfsf-reg-{tag}",)), "registration with a listed email is refused")
+        ok("Form: Registration" in logged(f"sfsf-reg-{tag}"), "log: the blocked registration names its form")
+
+        # Guest post
+        g = requests.Session()
+        url = f"{b.base}/posting.php?mode=post&f={forum}"
+        action, fields = form_fields(g.get(url).text, "postform")
+        page = post_back(g, b.base, url, action, {**fields, "username": f"sfsf-post-{tag}", "email": "a@a.com",
+                                                   "subject": "sfs form probe", "message": "sfs form probe text",
+                                                   "post": "Submit"})
+        ok("stopforumspam.com/removal" in page, "a guest post with a listed email is refused")
+        ok("Form: Guest post" in logged(f"sfsf-post-{tag}"), "log: the blocked guest post names its form")
+
+        # Contact Admin's form when that extension is enabled; it turns phpBB's
+        # own contact page off on every page load, so test that page otherwise
+        ca = b.sql("SELECT ext_active FROM phpbb_ext WHERE ext_name = 'phpbbmodders/contactadmin'")
+        if ca and str(ca[0][0]) == "1":
+            set_config(sfs_contactadmin=1, contactadmin_method=2, contactadmin_confirm=0)
+            b.purge_cache()
+            g = requests.Session()
+            url = f"{b.base}/{b.route('contactadmin')}"
+            action, fields = form_fields(g.get(url).text, "postform")
+            page = post_back(g, b.base, url, action, {
+                **fields, "username": f"sfsf-ca-{tag}", "email": "a@a.com", "email_confirm": "a@a.com",
+                "contact_subject": "sfs form probe", "message": "sfs form probe text", "submit": "Submit"})
+            ok("sent successfully" not in page, "Contact Admin's form refuses a listed email")
+            ok("Form: Contact Admin" in logged(f"sfsf-ca-{tag}"), "log: the blocked Contact Admin message names its form")
+        else:
+            g = requests.Session()
+            url = f"{b.base}/memberlist.php?mode=contactadmin"
+            form = g.get(url).text
+            action, fields = form_fields(form, "post")
+            page = post_back(g, b.base, url, action, {**fields, "name": f"sfsf-contact-{tag}", "email": "a@a.com",
+                                                       "subject": "sfs form probe", "message": "sfs form probe text",
+                                                       "submit": "Submit"})
+            ok("stopforumspam.com/removal" in page, "the contact page refuses a listed email")
+            ok("Form: Contact page" in logged(f"sfsf-contact-{tag}"), "log: the blocked contact page message names its form")
+
+        # An entry from before the form was logged: three values
+        b.php(f"$phpbb_log->add('user', 1, '203.0.113.30', 'LOG_SFS_MESSAGE', false, "
+              f"['reportee_id' => 1, '{old_name}', '203.0.113.30', 'old@example.com']);", check=True)
+        logs = admin.get(f"{b.base}/adm/index.php?i=acp_logs&mode=users&sid={sid}").text
+        ok("Form: Guest post" in logs, "ACP user log shows the form")
+        entry = re.search(r"(?s)%s.*?</td>" % re.escape(old_name), logs)
+        ok(entry and "Form:" not in entry.group(0) and "%4" not in entry.group(0) and "old@example.com" in entry.group(0),
+           "ACP user log: an entry from before the change still shows, without a form")
+    finally:
+        set_config(**{k: v for k, v in saved.items()})
+        b.sql("DELETE FROM phpbb_acl_groups WHERE group_id = ? AND forum_id = ?", (guests, forum))
+        for oid, role, setting in guest_acl:
+            b.sql("INSERT INTO phpbb_acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "VALUES (?, ?, ?, ?, ?)", (guests, forum, oid, role, setting))
+        b.sql("DELETE FROM phpbb_log WHERE log_data LIKE ? OR log_data LIKE ?", (f"%sfsf-%-{tag}%", f"%{old_name}%"))
+        b.php("$auth->acl_clear_prefetch();", check=True)
+        b.purge_cache()
 
 
 def check_stopforumspam_queue(b: Board, admin: requests.Session, page: str) -> None:
