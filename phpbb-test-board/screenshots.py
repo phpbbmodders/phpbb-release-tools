@@ -773,6 +773,39 @@ def shots_stopforumspam(board: Board, shoot: Shooter, args: argparse.Namespace) 
     shoot.shot("stopforumspam-report-button", f"viewtopic.php?t={topic}&sid={{sid}}", admin=True,
                selector=".post:has(li[id^='sfs'])", prepare=highlight_button)
     shots_stopforumspam_disapprove(board, shoot)
+    shots_stopforumspam_queue(board, shoot)
+
+
+def shots_stopforumspam_queue(board: Board, shoot: Shooter) -> None:
+    """The MCP's Stop Forum Spam tab, listing posts held for approval (1.7.0+).
+
+    Holds two example replies with made-up scores, one held on its score and
+    one because Stop Forum Spam was down, so nothing is looked up.
+    """
+    if not board.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'sfs_queue'"):
+        print("  [skip] stopforumspam-mcp-queue: this version has no approval queue")
+        return
+    board.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'sfs_queue'")
+    _, topic = busiest_forum_and_topic(board)
+    posts = [r[0] for r in board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? AND post_visibility = 1 "
+                                     "AND post_id <> (SELECT topic_first_post_id FROM phpbb_topics WHERE topic_id = ?) "
+                                     "ORDER BY post_id ASC LIMIT 2", (topic, topic))]
+    now = int(time.time())
+    held = (
+        # reason, checked, user name, email and IP frequency/confidence
+        ("score", 7, (0, 0), (18, 80.0), (3, 41.7)),
+        ("down", 0, (0, 0), (0, 0), (0, 0)),
+    )
+    for offset, (post, (reason, checked, name, email, ip)) in enumerate(zip(posts, held)):
+        board.sql("UPDATE phpbb_posts SET post_visibility = 0 WHERE post_id = ?", (post,))
+        board.sql("UPDATE phpbb_topics SET topic_posts_approved = topic_posts_approved - 1, "
+                  "topic_posts_unapproved = topic_posts_unapproved + 1 WHERE topic_id = ?", (topic,))
+        board.sql("INSERT INTO phpbb_sfs_queue (post_id, queue_time, queue_reason, queue_checked, username_freq, "
+                  "username_conf, email_freq, email_conf, ip_freq, ip_conf) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  (post, now - 600 * (offset + 1), reason, checked, *name, *email, *ip))
+    board.purge_cache()
+    shoot.shot("stopforumspam-mcp-queue", "mcp.php?i=-phpbbmodders-stopforumspam-mcp-queue_module&mode=queue&sid={sid}",
+               admin=True, selector="#page-body")
 
 
 def shots_banhammer(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:

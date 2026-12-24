@@ -1646,12 +1646,180 @@ def check_stopforumspam(b: Board) -> None:
     finally:
         b.php("$config->set('allow_sfs', 1);", check=True)
 
+    if b.sql("SELECT 1 FROM phpbb_config WHERE config_name = 'sfs_queue'"):
+        check_stopforumspam_queue(b, admin, page)
+
     out = b.cli("extension:disable", "phpbbmodders/sfscompanion")
     try:
         ok("Successfully" in out and "SFS Companion is installed" not in admin.get(page).text,
            "settings: note gone once SFS Companion is disabled")
     finally:
         b.cli("extension:enable", "phpbbmodders/sfscompanion")
+
+
+def check_stopforumspam_queue(b: Board, admin: requests.Session, page: str) -> None:
+    """Approval queue (1.7.0+): which new posts are held, the MCP tab, and its Approve and Disapprove.
+
+    Uses live Stop Forum Spam answers: test@test.com is listed with about 80%
+    confidence, and a@a.com is blacklisted (frequency 255, 99.95%). The
+    blocking threshold is raised to 99 so the guest with test@test.com gets
+    past it. Everything changed is put back afterwards.
+    """
+    names = ("sfs_queue", "sfs_queue_confidence", "sfs_queue_down", "sfs_threshold", "sfs_log_message",
+             "flood_interval", "enable_post_confirm", "email_check_mx", "sfsc_hp_enabled")
+    saved = {k: v for k, v in b.sql("SELECT config_name, config_value FROM phpbb_config WHERE "
+                                     + " OR ".join("config_name = ?" for _ in names), names)}
+    forum = int(b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0])
+    guests = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'GUESTS'")[0][0])
+    guest_acl = b.sql("SELECT auth_option_id, auth_role_id, auth_setting FROM phpbb_acl_groups "
+                      "WHERE group_id = ? AND forum_id = ?", (guests, forum))
+    tag = secrets.token_hex(4)
+    new_member = f"sfsq-new-{tag}"
+    old_member = f"sfsq-old-{tag}"
+    password = "SfsQueue-" + secrets.token_hex(6)
+    mcp_tab = f"{b.base}/mcp.php?i=-phpbbmodders-stopforumspam-mcp-queue_module&mode=queue"
+
+    def set_config(**values: object) -> None:
+        b.php("".join(f"$config->set('{k}', {json.dumps(str(v))});" for k, v in values.items()), check=True)
+
+    def save_settings(**values: object) -> str:
+        form = admin.get(page).text
+        action, fields = form_fields(form, "acp_stopforumspam")
+        current = dict(re.findall(r'<input[^>]*type="radio"[^>]*name="([^"]+)" value="([^"]*)"[^>]*checked', form))
+        current.update(dict(re.findall(r'<input[^>]*type="(?:text|number)"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', form)))
+        current["sfs_ban_time"] = "0"
+        return post_back(admin, f"{b.base}/adm", page, action,
+                         {**fields, **current, **{k: str(v) for k, v in values.items()}, "submit": "Submit"})
+
+    def new_post(session: requests.Session, url: str, extra: dict) -> tuple:
+        subject = "sfs queue probe " + secrets.token_hex(4)
+        form = session.get(url).text
+        action, fields = form_fields(form, "postform")
+        answer = post_back(session, b.base, url, action,
+                           {**fields, "subject": subject, "message": "sfs queue probe text", "post": "Submit", **extra})
+        row = b.sql("SELECT post_id, post_visibility FROM phpbb_posts WHERE post_subject = ?", (subject,))
+        return (int(row[0][0]), int(row[0][1])) if row else (0, -1), answer
+
+    def held(post_id: int) -> list:
+        return b.sql("SELECT queue_reason, queue_checked, email_freq, email_conf FROM phpbb_sfs_queue "
+                     "WHERE post_id = ?", (post_id,))
+
+    try:
+        # test.com has no mail server, which phpBB's own MX check would refuse first
+        set_config(sfs_threshold=99, sfs_log_message=1, flood_interval=0, enable_post_confirm=0, email_check_mx=0)
+        if "sfsc_hp_enabled" in saved:
+            # SFS Companion's honeypot would restrict the probe members for posting by script
+            set_config(sfsc_hp_enabled=0)
+        b.sql("DELETE FROM phpbb_acl_groups WHERE group_id = ? AND forum_id = ?", (guests, forum))
+        for option in ("f_list", "f_read", "f_post", "f_reply", "f_noapprove"):
+            b.sql("INSERT INTO phpbb_acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "SELECT ?, ?, auth_option_id, 0, 1 FROM phpbb_acl_options WHERE auth_option = ? AND is_local = 1",
+                  (guests, forum, option))
+        b.php("$auth->acl_clear_prefetch();", check=True)
+
+        guest_url = f"{b.base}/posting.php?mode=post&f={forum}"
+        listed_guest = {"username": f"sfsq-guest-{tag}", "email": "test@test.com"}
+        (post_id, visibility), _ = new_post(requests.Session(), guest_url, listed_guest)
+        ok(post_id and visibility == 1 and not held(post_id), "queue off by default: a listed guest's post is approved")
+
+        settings = admin.get(page).text
+        ok('name="sfs_queue"' in settings and 'name="sfs_queue_confidence"' in settings
+           and 'name="sfs_queue_down"' in settings, "settings: the approval queue options are shown")
+        ok("confidence is too large" in save_settings(sfs_queue=1, sfs_queue_confidence=101),
+           "settings: a confidence over 100 is refused")
+        ok(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfs_queue'")[0][0] == "0",
+           "settings: nothing saved when the confidence is refused")
+        save_settings(sfs_queue=1, sfs_queue_confidence=50, sfs_queue_down=0)
+        ok(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfs_queue'")[0][0] == "1",
+           "settings: the approval queue is turned on")
+
+        (guest_post, visibility), answer = new_post(requests.Session(), guest_url, listed_guest)
+        row = held(guest_post)
+        ok(guest_post and visibility == 0, "a guest with a listed email (80%) is saved unapproved")
+        ok(row and row[0][0] == "score" and int(row[0][1]) == 7 and float(row[0][3]) >= 50,
+           "the held guest post is recorded with its email score")
+        ok(b.sql("SELECT 1 FROM phpbb_log WHERE log_operation = 'LOG_SFS_QUEUED' AND log_data LIKE ?",
+                 (f"%sfsq-guest-{tag}%",)), "holding the post is logged")
+        (clean_post, visibility), _ = new_post(requests.Session(), guest_url,
+                                                {"username": f"sfsq-clean-{tag}", "email": f"sfsq-{tag}@example.com"})
+        ok(clean_post and visibility == 1 and not held(clean_post), "a guest who isn't listed is approved")
+        (blocked, _v), answer = new_post(requests.Session(), guest_url,
+                                         {"username": f"sfsq-spam-{tag}", "email": "a@a.com"})
+        ok(not blocked and "stopforumspam.com/removal" in answer,
+           "a guest at the blocking threshold is still refused, not queued")
+
+        new_id = b.add_user(new_member, password)
+        old_id = b.add_user(old_member, password)
+        b.sql("UPDATE phpbb_users SET user_email = 'a@a.com', user_new = 1 WHERE user_id = ?", (new_id,))
+        b.sql("UPDATE phpbb_users SET user_email = 'a@a.com', user_new = 0 WHERE user_id = ?", (old_id,))
+        # 100% can't be reached (a@a.com is 99.95%), so only the blocking threshold can hold the member
+        set_config(sfs_queue_confidence=100)
+        member = requests.Session()
+        b.login(member, new_member, password)
+        member_url = f"{b.base}/posting.php?mode=post&f={forum}"
+        (member_post, visibility), answer = new_post(member, member_url, {})
+        ok(member_post and visibility == 0 and held(member_post),
+           "a newly registered member at the blocking threshold is held, not refused")
+        cache_name = "_sfs_queue_" + hashlib.sha256(f"{new_member.lower()}\n127.0.0.1\na@a.com".encode()).hexdigest()
+        ok(b.php(f"echo is_array($phpbb_container->get('cache.driver')->get('{cache_name}')) ? 'yes' : 'no';").strip()
+           .endswith("yes"), "the member's answer is cached under a hashed name")
+        reply_url = f"{b.base}/posting.php?mode=reply&t=" + str(b.sql("SELECT topic_id FROM phpbb_posts WHERE post_id = 1")[0][0])
+        (reply_post, visibility), _ = new_post(member, reply_url, {})
+        ok(reply_post and visibility == 0 and held(reply_post), "the member's reply is held too")
+        established = requests.Session()
+        b.login(established, old_member, password)
+        (old_post, visibility), _ = new_post(established, member_url, {})
+        ok(old_post and visibility == 1 and not held(old_post), "an established member isn't checked")
+        set_config(sfs_queue_confidence=50)
+
+        tab = admin.get(mcp_tab).text
+        ok("Held posts" in tab and f"sfsq-guest-{tag}" in tab and new_member in tab,
+           "MCP tab lists the held posts")
+        ok("80% confidence" in tab or "confidence, frequency" in tab, "MCP tab shows the scores")
+        ok("test@test.com" not in tab and "a@a.com" not in tab, "MCP tab never shows email addresses")
+        ok("Stop Forum Spam" in admin.get(f"{b.base}/mcp.php").text, "the MCP has a Stop Forum Spam tab")
+        ok("Held posts" not in member.get(mcp_tab).text, "a member can't open the tab")
+
+        # Approve the guest post from the tab, through phpBB's own confirm screen
+        confirm = admin.post(mcp_tab, data={"action[approve]": "Approve", "post_id_list[]": [guest_post]}).text
+        action, fields = form_fields(confirm, "confirm")
+        ok("confirm_uid" in fields or "confirm_token" in fields, "Approve asks for confirmation")
+        post_back(admin, b.base, mcp_tab, action, {**fields, "confirm": "Yes"})
+        ok(int(b.sql("SELECT post_visibility FROM phpbb_posts WHERE post_id = ?", (guest_post,))[0][0]) == 1
+           and not held(guest_post), "Approve approves the post and takes it off the list")
+
+        # Disapprove the member's first post, with a reason
+        confirm = admin.post(mcp_tab, data={"action[disapprove]": "Disapprove", "post_id_list[]": [member_post]}).text
+        action, fields = form_fields(confirm, "confirm")
+        reasons = re.findall(r'<option value="(\d+)"[^>]*>([^<]+)</option>', confirm)
+        reason = next((rid for rid, text in reasons if "other" not in text.lower()), reasons[0][0] if reasons else "1")
+        post_back(admin, b.base, mcp_tab, action, {**fields, "reason_id": reason, "confirm": "Yes"})
+        ok(not b.sql("SELECT 1 FROM phpbb_posts WHERE post_id = ?", (member_post,)) and not held(member_post),
+           "Disapprove removes the post and takes it off the list")
+
+        # Deleting a held post some other way also takes it off the list
+        b.php(f"include_once($phpbb_root_path . 'includes/functions_admin.php'); delete_posts('post_id', [{reply_post}]);",
+              check=True)
+        ok(not held(reply_post), "deleting a held post takes it off the list")
+
+        set_config(sfs_queue=0)
+        ok("Held posts" not in admin.get(mcp_tab).text, "the tab is gone with the queue off")
+    finally:
+        set_config(**saved)
+        b.sql("DELETE FROM phpbb_acl_groups WHERE group_id = ? AND forum_id = ?", (guests, forum))
+        for option_id, role_id, setting in guest_acl:
+            b.sql("INSERT INTO phpbb_acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "VALUES (?, ?, ?, ?, ?)", (guests, forum, option_id, role_id, setting))
+        probe_posts = [int(r[0]) for r in b.sql("SELECT post_id FROM phpbb_posts WHERE post_subject LIKE 'sfs queue probe %'")]
+        if probe_posts:
+            b.php("include_once($phpbb_root_path . 'includes/functions_admin.php');"
+                  f"delete_posts('post_id', [{', '.join(map(str, probe_posts))}]);", check=True)
+        for name in (new_member, old_member):
+            b.php("include_once($phpbb_root_path . 'includes/functions_user.php');"
+                  f"$id = (int) $db->sql_fetchfield('user_id', false, $db->sql_query(\"SELECT user_id FROM \" . USERS_TABLE . \" WHERE username = '{name}'\"));"
+                  "if ($id) { user_delete('remove', $id); }")
+        b.sql("DELETE FROM phpbb_log WHERE log_data LIKE ?", (f"%sfsq-%-{tag}%",))
+        b.php("$auth->acl_clear_prefetch();", check=True)
 
 
 def check_sfscompanion(b: Board) -> None:
@@ -1673,6 +1841,13 @@ def check_sfscompanion(b: Board) -> None:
     ok("probe-spammer" not in errors and "Altered board settings" not in errors, "SFS errors page shows nothing else")
     ok("probe-spammer" in admin.get(page + "blocks&isearch=203.0.113.*").text
        and "probe-spammer" not in admin.get(page + "blocks&isearch=192.0.2.*").text, "IP search filters the list")
+    held_ops = b.php("echo implode(',', \\phpbbmodders\\sfscompanion\\event\\listener::SFS_BLOCK_OPS);")
+    if "LOG_SFS_QUEUED" in held_ops:
+        # Stop Forum Spam 1.7.0's held posts are listed with the blocks
+        b.php("$phpbb_log->add('user', 2, '203.0.113.10', 'LOG_SFS_QUEUED', false, "
+              "['reportee_id' => 2, 'probe-held', '203.0.113.10', 'probe-held@example.com', '80']);")
+        ok("probe-held" in admin.get(page + "blocks").text and "probe-held" not in admin.get(page + "errors").text,
+           "Spam blocks page lists posts held for approval")
 
     action, fields = form_fields(blocks, "sfs_log")
     body = post_back(admin, f"{b.base}/adm", page + "blocks", action, {**fields, "delall": "Delete all"})
