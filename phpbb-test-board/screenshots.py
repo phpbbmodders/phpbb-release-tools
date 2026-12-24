@@ -961,6 +961,17 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
             p.click(f"a[href*='sfs-companion/lookup/{visitor_sid}']")
             p.frame_locator(".sfsc-lookup-overlay-frame").locator("text=Whois record").wait_for()
         shoot.shot("sfscompanion-viewonline-lookup", "viewonline.php?sid={sid}", admin=True, prepare=open_overlay)
+    if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_sfs_email'"):
+        # A member's post at 8.8.8.8 in the MCP, with the lookup panel loaded under the post text
+        post = board.sql("SELECT p.post_id FROM phpbb_posts p JOIN phpbb_users u ON u.user_id = p.poster_id "
+                         "WHERE u.user_type = 0 AND u.user_id <> 2 ORDER BY p.post_id LIMIT 1")
+        post_id = post[0][0] if post else 1
+        board.sql("UPDATE phpbb_posts SET poster_ip = '8.8.8.8' WHERE post_id = ?", (post_id,))
+
+        def load_panel(p) -> None:
+            p.locator(".sfsc-lookup-panel table.sfsc-lookup").wait_for()
+        shoot.shot("sfscompanion-mcp-lookup", f"mcp.php?i=main&mode=post_details&p={post_id}&sid={{sid}}", admin=True,
+                   selector="div.postbody:has(.sfsc-lookup-panel)", prepare=load_panel)
     member = board.sql("SELECT user_id FROM phpbb_users WHERE user_type = 0 AND user_id <> 2 "
                        "ORDER BY user_posts DESC, user_id LIMIT 1")
     member_id = member[0][0] if member else 2

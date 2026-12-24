@@ -1732,12 +1732,16 @@ def check_sfscompanion(b: Board) -> None:
     # The Who is online lookup arrived later in 1.2.0
     if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_overlay'"):
         check_sfscompanion_viewonline(b, admin, page)
+    # The MCP lookup panel and its permission arrived last in 1.2.0
+    if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_sfs_email'"):
+        check_sfscompanion_mcp(b, admin, page)
+        check_sfscompanion_mcpipinfo_copy(b)
 
 
 # Every field of SFS Companion's IP lookups form at its default; form_fields() only returns hidden fields,
 # and a radio button left out of a post is saved as "No"
 SFSC_LOOKUP_FORM = {"sfsc_lookup_whois": "1", "sfsc_lookup_hostname": "1", "sfsc_lookup_location": "1",
-                    "sfsc_lookup_tor": "1", "sfsc_lookup_sfs_ip": "1", "sfsc_lookup_vpn": "0",
+                    "sfsc_lookup_tor": "1", "sfsc_lookup_sfs_ip": "1", "sfsc_lookup_sfs_email": "0", "sfsc_lookup_vpn": "0",
                     "sfsc_lookup_location_key": "", "sfsc_lookup_vpn_key": "", "sfsc_lookup_cache_ttl": "60",
                     "sfsc_lookup_tor_ttl": "30", "sfsc_lookup_overlay": "1", "sfsc_lookup_map": "0",
                     "submit": "Submit"}
@@ -1797,6 +1801,141 @@ def check_sfscompanion_viewonline(b: Board, admin: requests.Session, page: str) 
         ok("sfsc-lookup-map" in admin.get(f"{b.base}/{route}", timeout=90).text,
            "IP lookup page: the embedded map shows when it is turned on")
     finally:
+        for name, value in start.items():
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
+
+
+def check_sfscompanion_mcp(b: Board, admin: requests.Session, page: str) -> None:
+    """The IP lookup panel in the MCP, its page and the m_ip_lookup permission (SFS Companion 1.2.0+).
+
+    The welcome post is moved to 8.8.8.8, so the panel really asks the registries, ip-api.com and
+    Stop Forum Spam; only stable facts are checked. Everything changed is put back afterwards.
+    """
+    def config(name: str) -> str:
+        rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
+        return str(rows[0][0]) if rows else ""
+
+    def option_id(name: str) -> int:
+        return b.sql("SELECT auth_option_id FROM phpbb_acl_options WHERE auth_option = ?", (name,))[0][0]
+
+    forum, old_ip, poster = b.sql("SELECT forum_id, poster_ip, poster_id FROM phpbb_posts WHERE post_id = 1")[0]
+    email = b.sql("SELECT user_email FROM phpbb_users WHERE user_id = ?", (poster,))[0][0]
+    b.sql("UPDATE phpbb_posts SET poster_ip = '8.8.8.8' WHERE post_id = 1")
+    post_page = f"{b.base}/{b.route('sfs-companion/lookup/post')}/1"
+    panel = post_page + "/panel"
+    details = f"{b.base}/mcp.php?i=main&mode=post_details&p=1"
+
+    # A Standard Moderator of the forum (the role gets m_ip_lookup), a moderator with only
+    # "Can view post details" there, and a member
+    suffix = secrets.token_hex(3)  # unique names, so the check can rerun on a seed board
+    pw = {name: secrets.token_urlsafe(12) for name in ("mod", "info", "member")}
+    mod_id = b.add_user(f"sfscmod{suffix}", pw["mod"])
+    info_id = b.add_user(f"sfscinfo{suffix}", pw["info"])
+    b.add_user(f"sfscmember{suffix}", pw["member"])
+    role = b.sql("SELECT role_id FROM phpbb_acl_roles WHERE role_name = 'ROLE_MOD_STANDARD'")[0][0]
+    b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+          "VALUES (?, ?, 0, ?, 0)", (mod_id, forum, role))
+    for option in ("m_", "m_info"):
+        b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+              "VALUES (?, ?, ?, 0, 1)", (info_id, forum, option_id(option)))
+    b.sql("UPDATE phpbb_users SET user_permissions = ''")
+    b.purge_cache()
+    sessions = {}
+    for name in ("mod", "info", "member"):
+        sessions[name] = requests.Session()
+        b.login(sessions[name], f"sfsc{name}{suffix}", pw[name])
+
+    now = int(time.time())
+    reason = b.sql("SELECT MIN(reason_id) FROM phpbb_reports_reasons")[0][0]
+    b.sql("INSERT INTO phpbb_reports (reason_id, post_id, user_id, user_notify, report_closed, report_time, report_text, "
+          "pm_id, reported_post_text, reported_post_uid, reported_post_bitfield) "
+          "VALUES (?, 1, 2, 0, 0, ?, 'probe', 0, '', '', '')", (reason, now))
+    report_id = b.sql("SELECT MAX(report_id) FROM phpbb_reports")[0][0]
+    b.sql("UPDATE phpbb_posts SET post_reported = 1 WHERE post_id = 1")
+    b.sql("INSERT INTO phpbb_posts (topic_id, forum_id, poster_id, poster_ip, post_time, post_visibility, "
+          "post_subject, post_text, bbcode_uid, bbcode_bitfield) "
+          "VALUES (1, ?, 2, '8.8.8.8', ?, 0, 'Re: probe', '<t>Unapproved probe post</t>', '', '')", (forum, now))
+    queued = b.sql("SELECT MAX(post_id) FROM phpbb_posts")[0][0]
+
+    try:
+        ok(option_id("m_ip_lookup") and b.sql(
+            "SELECT 1 FROM phpbb_acl_roles_data d JOIN phpbb_acl_roles r ON r.role_id = d.role_id "
+            "WHERE r.role_name = 'ROLE_MOD_FULL' AND d.auth_option_id = ?", (option_id("m_ip_lookup"),)),
+           "permission: m_ip_lookup exists and the Full Moderator role has it")
+
+        body = admin.get(details).text
+        ok('class="panel sfsc-lookup-panel"' in body and "sfsc_lookup_panel.js" in body and "sfsc_lookup.css" in body,
+           "MCP post details: the lookup panel placeholder, its script and stylesheet")
+        ok(f"{b.route('sfs-companion/lookup/post')}/1" in html.unescape(body), "MCP post details: the post's IP link opens the IP lookup page")
+        ok("action=whois" in html.unescape(body), "MCP post details: the other-IPs list keeps phpBB's Whois links")
+
+        answer = admin.get(panel, timeout=90)
+        ok(answer.status_code == 200 and "IP lookup: 8.8.8.8" in answer.text and "<html" not in answer.text,
+           "panel: an admin gets the panel's HTML only")
+        ok("AS15169" in answer.text and "dns.google" in answer.text and "whois.arin.net" in answer.text,
+           "panel: ASN, host name and ARIN record")
+        ok("Couldn" not in answer.text and re.search(r'Stop Forum Spam email check</th>\s*<td class="sfsc-state-off"', answer.text),
+           "panel: no lookup failed, and the email check is off by default")
+        full = admin.get(post_page, timeout=90)
+        ok(full.status_code == 200 and 'id="page-header"' in full.text and "Back to the post details" in full.text,
+           "IP lookup page: a full board page with a link back to the post")
+
+        for label, url in (("report details", f"{b.base}/mcp.php?i=reports&mode=report_details&r={report_id}"),
+                           ("approval details", f"{b.base}/mcp.php?i=queue&mode=approve_details&p={queued}")):
+            ok('class="panel sfsc-lookup-panel"' in admin.get(url).text, f"MCP {label}: the lookup panel is shown")
+
+        mod = sessions["mod"]
+        ok('class="panel sfsc-lookup-panel"' in mod.get(details).text and mod.get(panel, timeout=90).status_code == 200,
+           "Standard Moderator of the forum: sees and can load the panel")
+        info = sessions["info"]
+        body = info.get(details).text
+        ok("8.8.8.8" in body and "sfsc-lookup-panel" not in body and "sfs-companion/lookup/post" not in body,
+           "moderator without m_ip_lookup: sees the post's IP and phpBB's Whois link, but no panel")
+        ok(info.get(panel).status_code == 403 and info.get(post_page).status_code == 403,
+           "moderator without m_ip_lookup: the lookup routes give 403")
+        ok(sessions["member"].get(panel).status_code == 403, "member: the panel route gives 403")
+        ok(admin.get(f"{b.base}/{b.route('sfs-companion/lookup/post')}/999999/panel").status_code == 404,
+           "panel: a missing post gives 404")
+
+        settings = page + "lookups"
+        action, fields = form_fields(admin.get(settings).text, "acp_sfs_lookups")
+        post_back(admin, f"{b.base}/adm", settings, action, {**fields, **SFSC_LOOKUP_FORM, "sfsc_lookup_sfs_email": "1"})
+        ok(config("sfsc_lookup_sfs_email") == "1", "IP lookups: the email check is saved")
+        answer = admin.get(panel, timeout=90).text
+        ok(re.search(r'Stop Forum Spam email check</th>\s*<td class="sfsc-state-(found|not_listed)', answer) and email not in answer,
+           "panel: the email check runs without showing the address")
+    finally:
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'sfsc_lookup_sfs_email'")
+        b.sql("DELETE FROM phpbb_reports WHERE report_id = ?", (report_id,))
+        b.sql("DELETE FROM phpbb_posts WHERE post_id = ?", (queued,))
+        b.sql("UPDATE phpbb_posts SET poster_ip = ?, post_reported = 0 WHERE post_id = 1", (old_ip,))
+        b.sql("DELETE FROM phpbb_acl_users WHERE user_id IN (?, ?)", (mod_id, info_id))
+        b.sql("UPDATE phpbb_users SET user_permissions = ''")
+        b.purge_cache()
+
+
+def check_sfscompanion_mcpipinfo_copy(b: Board) -> None:
+    """MCP Post details enhanced's settings are carried over by SFS Companion's migration (1.2.0+).
+
+    Runs the migration's copy step against config rows as that extension leaves them; puts the settings back.
+    """
+    names = ("sfsc_lookup_location", "sfsc_lookup_location_key", "sfsc_lookup_sfs_ip", "sfsc_lookup_sfs_email",
+             "sfsc_lookup_cache_ttl")
+    start = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN (?, ?, ?, ?, ?)", names))
+    copy = ("$c = $phpbb_container; $args = [$config, $db, $c->get('dbal.tools'), $phpbb_root_path, $phpEx, $table_prefix];"
+            "if ($c->hasParameter('tables')) { $args[] = $c->getParameter('tables'); }"
+            "(new \\phpbbmodders\\sfscompanion\\migrations\\lookup_mcp_1_2_0(...$args))->copy_mcpipinfo_settings();")
+    try:
+        b.php("$config->set('claudeai_mcpipinfo_ipapi_enable', 0); $config->set('claudeai_mcpipinfo_ipapi_key', 'probeKey_1');"
+              "$config->set('claudeai_mcpipinfo_sfs_enable', 1); $config->set('claudeai_mcpipinfo_sfs_email', 1);"
+              "$config->set('claudeai_mcpipinfo_cache_hours', 24);" + copy, check=True)
+        saved = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN (?, ?, ?, ?, ?)", names))
+        ok(saved == {"sfsc_lookup_location": "0", "sfsc_lookup_location_key": "probeKey_1", "sfsc_lookup_sfs_ip": "1",
+                     "sfsc_lookup_sfs_email": "1", "sfsc_lookup_cache_ttl": "1440"},
+           "mcpipinfo settings copy: switches, key, email check and 24 hours as 1440 minutes")
+    finally:
+        b.sql("DELETE FROM phpbb_config WHERE config_name LIKE 'claudeai_mcpipinfo_%'")
         for name, value in start.items():
             b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
         b.purge_cache()
