@@ -74,11 +74,14 @@ class Shooter:
         return self._admin_sid
 
     def shot(self, name: str, url: str, admin: bool = False, phone: bool = False,
-             selector: str = "", prepare: Callable = None, full_page: bool = False) -> None:
+             selector: str = "", prepare: Callable = None, full_page: bool = False,
+             session: requests.Session = None) -> None:
         """Save one screenshot as OUT_DIR/NAME.png.
 
         url is relative to the board root. With admin=True the admin's session
-        is used and {sid} in url is replaced by its session id. selector crops
+        is used and {sid} in url is replaced by its session id. session, a
+        requests session logged in with Board.login(), shows the page as that
+        member instead. selector crops
         the image to that element; prepare(page) runs before the capture, for
         example to open a tab or wait for results loaded by JavaScript.
         full_page captures the whole page instead of the visible window.
@@ -90,9 +93,15 @@ class Shooter:
                    "device_scale_factor": 1, "is_mobile": phone, "has_touch": phone}
         if admin:
             options["user_agent"] = self._admin_agent
+        elif session is not None:
+            # phpBB checks the browser string against the one that logged in.
+            options["user_agent"] = session.headers["User-Agent"]
         context = self.browser.new_context(**options)
         if admin:
             context.add_cookies(self._admin_cookies)
+        elif session is not None:
+            context.add_cookies([{"name": c.name, "value": c.value, "domain": "localhost", "path": "/"}
+                                 for c in session.cookies])
         page = context.new_page()
         page.set_default_timeout(TIMEOUT_MS)
         target = self.out_dir / f"{name}.png"
@@ -967,6 +976,10 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
         (now - 9000, "pm", "time", 2, 3, "free_followers", "followers@example.com", "192.0.2.77",
          "Hello friend", "I have a great business offer for you...", 0, 0),
     )
+    login_check = bool(board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_hp_check_login'"))
+    if login_check:
+        # A bot that filled in the login form's hidden fields (1.2.0+): no account is recorded or restricted
+        trips = ((now - 120, "login", "field", 0, 1, "jane_example", "", "203.0.113.51", "", "", 0, 0),) + trips
     if board.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'phpbb_sfsc_honeypot_trips'"):
         for trip in trips:
             board.sql("INSERT INTO phpbb_sfsc_honeypot_trips (trip_time, trip_form, trip_reason, submit_seconds, "
@@ -980,6 +993,8 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
     if board.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'phpbb_sfsc_honeypot_trips'"):
         shoot.shot("sfscompanion-acp-honeypot", page + "honeypot", admin=True, full_page=True)
         shoot.shot("sfscompanion-acp-honeypot-trips", page + "honeypot_trips", admin=True)
+    if login_check:
+        shots_sfscompanion_login_pm(board, shoot, page)
     if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_cache_ttl'"):
         shoot.shot("sfscompanion-acp-lookups", page + "lookups", admin=True, full_page=True)
         shoot.shot("sfscompanion-acp-lookup", page + "blocks&whois=true&ip=8.8.8.8", admin=True)
@@ -1012,6 +1027,38 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
         p.add_style_tag(content="a[href*='sfs-companion/finder'] { background: #ffd54f; border-radius: 3px; padding: 2px 3px; }")
     shoot.shot("sfscompanion-profile-link", f"memberlist.php?mode=viewprofile&u={member_id}&sid={{sid}}",
                admin=True, selector=".panel:has(a[href*='sfs-companion/finder'])", prepare=highlight_link)
+
+
+def shots_sfscompanion_login_pm(board: Board, shoot: Shooter, page: str) -> None:
+    """sfscompanion 1.2.0+: the login form setting, and a restricted member's PM to a regular member refused."""
+    def highlight_login_setting(p) -> None:
+        p.add_style_tag(content="dl:has(input[name='sfsc_hp_check_login']) { outline: 3px solid #d31141; "
+                                "outline-offset: 2px; }")
+    shoot.shot("sfscompanion-acp-honeypot-login", page + "honeypot", admin=True,
+               selector="fieldset:has(input[name='sfsc_hp_check_login'])", prepare=highlight_login_setting)
+
+    # A member the honeypot restricted writes to a regular member: the message is refused with the reason
+    restricted_pw = secrets.token_urlsafe(12)
+    restricted_id = board.add_user("restricted_example", restricted_pw)
+    board.add_user("regular_member", secrets.token_urlsafe(12))
+    group_id = board.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'SFSC_HONEYPOT_RESTRICTED'")[0][0]
+    board.sql("INSERT INTO phpbb_user_group (group_id, user_id, group_leader, user_pending) VALUES (?, ?, 0, 0)",
+              (group_id, restricted_id))
+    board.purge_cache()
+    session = requests.Session()
+    board.login(session, "restricted_example", restricted_pw)
+
+    def send_to_member(p) -> None:
+        p.fill("#username_list", "regular_member")
+        p.click("input[name='add_to']")
+        p.wait_for_selector("a:has-text('regular_member')")
+        p.fill("#subject", "Hello")
+        p.fill("#message", "Hi, can you help me with my account?")
+        p.wait_for_timeout(1500)  # phpBB rejects forms submitted within about a second of loading
+        p.click("input[name='post']")
+        p.wait_for_selector("text=can only send private messages")
+    shoot.shot("sfscompanion-pm-staff-only", "ucp.php?i=pm&mode=compose", session=session,
+               selector="#postform", prepare=send_to_member)
 
 
 CONTACTADMIN_CONFIG = {
