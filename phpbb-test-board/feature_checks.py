@@ -1736,6 +1736,7 @@ def check_sfscompanion(b: Board) -> None:
     if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_sfs_email'"):
         check_sfscompanion_mcp(b, admin, page)
         check_sfscompanion_mcpipinfo_copy(b)
+        check_sfscompanion_mark_all(b, admin, page)
 
 
 # Every field of SFS Companion's IP lookups form at its default; form_fields() only returns hidden fields,
@@ -1913,6 +1914,26 @@ def check_sfscompanion_mcp(b: Board, admin: requests.Session, page: str) -> None
         b.sql("DELETE FROM phpbb_acl_users WHERE user_id IN (?, ?)", (mod_id, info_id))
         b.sql("UPDATE phpbb_users SET user_permissions = ''")
         b.purge_cache()
+
+
+def check_sfscompanion_mark_all(b: Board, admin: requests.Session, page: str) -> None:
+    """Mark all / Unmark all on the lists with checkboxes, shown only when a list has entries (1.2.0+)."""
+    b.php("$phpbb_log->add('user', 2, '203.0.113.20', 'LOG_SFS_MESSAGE', false, "
+          "['reportee_id' => 2, 'probe-markall', '203.0.113.20', 'probe-markall@example.com']);"
+          "$phpbb_log->add('admin', 2, '198.51.100.20', 'LOG_SFS_DOWN', false, ['probe-markall@example.com']);")
+    b.sql("INSERT INTO phpbb_sfsc_honeypot_trips (trip_time, trip_form, trip_reason, username, user_ip, excerpt) "
+          "VALUES (?, 'register', 'field', 'probe-markall', '192.0.2.60', '')", (int(time.time()),))
+    try:
+        for mode, form, name in (("blocks", "sfs_log", "mark"), ("errors", "sfs_log", "mark"),
+                                 ("honeypot_trips", "sfs_honeypot_trips", "mark"), ("scan", "sfs_scan", "id_list")):
+            body = admin.get(page + mode).text
+            ok(f"marklist('{form}', '{name}', true)" in body and f"marklist('{form}', '{name}', false)" in body,
+               f"{mode}: Mark all and Unmark all for the list's checkboxes")
+    finally:
+        b.sql("DELETE FROM phpbb_log WHERE log_data LIKE ?", ("%probe-markall%",))
+        b.sql("DELETE FROM phpbb_sfsc_honeypot_trips WHERE username = 'probe-markall'")
+    ok("marklist('sfs_log'" not in admin.get(page + "errors&isearch=192.0.2.250").text,
+       "errors: no Mark all when the list is empty")
 
 
 def check_sfscompanion_mcpipinfo_copy(b: Board) -> None:
