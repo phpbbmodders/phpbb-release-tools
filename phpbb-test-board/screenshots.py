@@ -907,7 +907,7 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
 
     Needs --with phpbbmodders/stopforumspam; use --seed. The scan page is
     left out because it sends the board's users to stopforumspam.com; the IP
-    lookup page (1.2.0+) is shot for 8.8.8.8, Google's public DNS address.
+    lookup pages (1.2.0+) are shot for 8.8.8.8, Google's public DNS address.
     """
     enable_stopforumspam(board)
     # Example log entries in the shape phpbbmodders/stopforumspam writes them:
@@ -950,6 +950,17 @@ def shots_sfscompanion(board: Board, shoot: Shooter, args: argparse.Namespace) -
     if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_cache_ttl'"):
         shoot.shot("sfscompanion-acp-lookups", page + "lookups", admin=True, full_page=True)
         shoot.shot("sfscompanion-acp-lookup", page + "blocks&whois=true&ip=8.8.8.8", admin=True)
+    if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_lookup_overlay'"):
+        # An online member at 8.8.8.8, whose Whois link on Who is online opens the overlay
+        member_pw = secrets.token_urlsafe(12)
+        board.add_user("example_visitor", member_pw)
+        visitor_sid = board.login(requests.Session(), "example_visitor", member_pw)
+        board.sql("UPDATE phpbb_sessions SET session_ip = '8.8.8.8' WHERE session_id = ?", (visitor_sid,))
+
+        def open_overlay(p) -> None:
+            p.click(f"a[href*='sfs-companion/lookup/{visitor_sid}']")
+            p.frame_locator(".sfsc-lookup-overlay-frame").locator("text=Whois record").wait_for()
+        shoot.shot("sfscompanion-viewonline-lookup", "viewonline.php?sid={sid}", admin=True, prepare=open_overlay)
     member = board.sql("SELECT user_id FROM phpbb_users WHERE user_type = 0 AND user_id <> 2 "
                        "ORDER BY user_posts DESC, user_id LIMIT 1")
     member_id = member[0][0] if member else 2
