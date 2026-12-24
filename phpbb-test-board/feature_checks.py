@@ -2041,6 +2041,134 @@ def check_sfscompanion(b: Board) -> None:
         check_sfscompanion_mcp(b, admin, page)
         check_sfscompanion_mcpipinfo_copy(b)
         check_sfscompanion_mark_all(b, admin, page)
+    # The login honeypot and staff-only PMs for restricted accounts need phpBB 3.3.20
+    if b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'sfsc_hp_check_login'"):
+        check_sfscompanion_login_honeypot(b, admin, page)
+        check_sfscompanion_restricted_pm(b)
+
+
+def sfsc_config(b: Board, names: tuple) -> dict:
+    """Return the current values of the given config settings."""
+    return {k: v for k, v in b.sql("SELECT config_name, config_value FROM phpbb_config WHERE "
+                                   + " OR ".join("config_name = ?" for _ in names), names)}
+
+
+def sfsc_set_config(b: Board, **values: object) -> None:
+    b.php("".join(f"$config->set('{k}', {json.dumps(str(v))});" for k, v in values.items()), check=True)
+
+
+def check_sfscompanion_login_honeypot(b: Board, admin: requests.Session, page: str) -> None:
+    """Login honeypot (1.2.0, phpBB 3.3.20+): a filled-in decoy field refuses the login and logs a
+    "login" trip without restricting the account; the minimum time isn't checked; the setting
+    turns it off. Automatic bans are off meanwhile, so the board's own address is never banned."""
+    names = ("sfsc_hp_enabled", "sfsc_hp_check_login", "sfsc_hp_min_seconds", "sfsc_hp_ban_threshold")
+    saved = sfsc_config(b, names)
+    tag = secrets.token_hex(3)
+    name, password = f"sfsclogin{tag}", secrets.token_urlsafe(12)
+    user_id = b.add_user(name, password)
+
+    def attempt(decoy: str) -> bool:
+        """Log in through the login page; return whether the session is now the member's."""
+        session = requests.Session()
+        url = f"{b.base}/ucp.php?mode=login"
+        form = session.get(url).text
+        fields = dict(re.findall(r'name="(form_token|creation_time|sid|redirect)" value="([^"]*)"', form))
+        time.sleep(1.1)  # phpBB's own minimum form time
+        session.post(url, data={**fields, "username": name, "password": password, "login": "Login",
+                                "hp_website": decoy, "hp_phone": ""})
+        sid = next((c.value for c in session.cookies if c.name.endswith("_sid")), "")
+        row = b.sql("SELECT session_user_id FROM phpbb_sessions WHERE session_id = ?", (sid,))
+        return bool(row) and int(row[0][0]) == user_id
+
+    try:
+        # A minimum time far above the second the form takes proves it isn't checked on login
+        sfsc_set_config(b, sfsc_hp_enabled=1, sfsc_hp_check_login=1, sfsc_hp_min_seconds=60, sfsc_hp_ban_threshold=0)
+        b.purge_cache()
+        ok('name="hp_website"' in requests.get(f"{b.base}/ucp.php?mode=login").text,
+           "login form carries the hidden honeypot fields")
+        ok(attempt(""), "login: an ordinary login works, however quick (no time check)")
+        ok(not attempt("http://spam.example/"), "login: a filled-in hidden field refuses the login")
+        trip = b.sql("SELECT trip_reason, user_id FROM phpbb_sfsc_honeypot_trips WHERE trip_form = 'login' AND username = ?",
+                     (name,))
+        ok(trip and trip[0][0] == "field" and int(trip[0][1]) == 1, "login: the trip is logged as a login, with no account")
+        ok(not b.sql("SELECT 1 FROM phpbb_user_group ug, phpbb_groups g WHERE ug.group_id = g.group_id "
+                     "AND g.group_name = 'SFSC_HONEYPOT_RESTRICTED' AND ug.user_id = ?", (user_id,)),
+           "login: the account named isn't restricted")
+        ok("Login" in admin.get(page + "honeypot_trips").text, "honeypot trips: the login trip is listed")
+        ok("sfsc_hp_check_login" in admin.get(page + "honeypot").text, "honeypot settings: the login setting is shown")
+        sfsc_set_config(b, sfsc_hp_check_login=0)
+        ok(attempt("http://spam.example/"), "login: with the login check off, the hidden field is ignored")
+    finally:
+        sfsc_set_config(b, **saved)
+        b.sql("DELETE FROM phpbb_sfsc_honeypot_trips WHERE username = ?", (name,))
+        b.purge_cache()
+
+
+def check_sfscompanion_restricted_pm(b: Board) -> None:
+    """Restricted accounts PM staff only (1.2.0, phpBB 3.3.20+): administrators, forum moderators
+    and a group of only staff get the message; a regular member and a mixed group don't. An
+    account that isn't restricted can still PM anyone."""
+    names = ("sfsc_hp_enabled", "sfsc_hp_min_seconds", "sfsc_hp_ban_threshold")
+    saved = sfsc_config(b, names)
+    receive = b.sql("SELECT group_id, group_receive_pm FROM phpbb_groups WHERE group_name IN ('ADMINISTRATORS', 'REGISTERED')")
+    tag = secrets.token_hex(3)
+    pw = {k: secrets.token_urlsafe(12) for k in ("restricted", "member", "modr", "free")}
+    ids = {k: b.add_user(f"sfscpm{k}{tag}", pw[k]) for k in pw}
+    restricted_group = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'SFSC_HONEYPOT_RESTRICTED'")[0][0])
+    admins_group = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'ADMINISTRATORS'")[0][0])
+    registered_group = int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'REGISTERED'")[0][0])
+    forum = int(b.sql("SELECT forum_id FROM phpbb_posts WHERE post_id = 1")[0][0])
+    option = {n: int(b.sql("SELECT auth_option_id FROM phpbb_acl_options WHERE auth_option = ? AND is_local = 1", (n,))[0][0])
+              for n in ("m_", "m_approve")}
+
+    def send(who: str, recipients: dict) -> bool:
+        """Send a PM from one of the probe accounts; return whether it was stored."""
+        session = requests.Session()
+        b.login(session, f"sfscpm{who}{tag}", pw[who])
+        url = f"{b.base}/ucp.php?i=pm&mode=compose"
+        action, fields = form_fields(session.get(url).text, "postform")
+        subject = "sfsc pm probe " + secrets.token_hex(4)
+        answer = post_back(session, b.base, url, action, {**fields, **recipients, "subject": subject,
+                                                           "message": "sfsc pm probe text", "post": "Submit"})
+        sent = bool(b.sql("SELECT 1 FROM phpbb_privmsgs WHERE message_subject = ?", (subject,)))
+        if not sent:
+            send.last_answer = answer
+        return sent
+
+    try:
+        sfsc_set_config(b, sfsc_hp_enabled=1, sfsc_hp_min_seconds=0, sfsc_hp_ban_threshold=0)
+        b.sql("INSERT INTO phpbb_user_group (group_id, user_id, group_leader, user_pending) VALUES (?, ?, 0, 0)",
+              (restricted_group, ids["restricted"]))
+        for name in ("m_", "m_approve"):
+            b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "VALUES (?, ?, ?, 0, 1)", (ids["modr"], forum, option[name]))
+        # phpBB itself drops a group recipient unless the group can receive messages
+        b.sql("UPDATE phpbb_groups SET group_receive_pm = 1 WHERE group_name IN ('ADMINISTRATORS', 'REGISTERED')")
+        b.sql("UPDATE phpbb_users SET user_permissions = ''")
+        b.purge_cache()
+
+        ok(not send("restricted", {f"address_list[u][{ids['member']}]": "to"})
+           and "only send private messages to the board" in getattr(send, "last_answer", ""),
+           "restricted PM: refused to a regular member, saying why")
+        ok(send("restricted", {"address_list[u][2]": "to"}), "restricted PM: an administrator gets it")
+        ok(send("restricted", {f"address_list[u][{ids['modr']}]": "to"}), "restricted PM: a forum moderator gets it")
+        ok(not send("restricted", {"address_list[u][2]": "to", f"address_list[u][{ids['member']}]": "to"}),
+           "restricted PM: refused when one of several recipients isn't staff")
+        ok(send("restricted", {f"address_list[g][{admins_group}]": "to"}),
+           "restricted PM: a group of only staff (Administrators) gets it")
+        ok(not send("restricted", {f"address_list[g][{registered_group}]": "to"})
+           and "only send private messages to the board" in getattr(send, "last_answer", ""),
+           "restricted PM: refused to a group with regular members (Registered users)")
+        ok(send("free", {f"address_list[u][{ids['member']}]": "to"}),
+           "an account that isn't restricted can still PM a regular member")
+    finally:
+        sfsc_set_config(b, **saved)
+        b.sql("DELETE FROM phpbb_user_group WHERE group_id = ? AND user_id = ?", (restricted_group, ids["restricted"]))
+        b.sql("DELETE FROM phpbb_acl_users WHERE user_id = ?", (ids["modr"],))
+        for group_id, value in receive:
+            b.sql("UPDATE phpbb_groups SET group_receive_pm = ? WHERE group_id = ?", (value, group_id))
+        b.sql("UPDATE phpbb_users SET user_permissions = ''")
+        b.purge_cache()
 
 
 def sfsc_ip_bans(b: Board, ip: str) -> list:
