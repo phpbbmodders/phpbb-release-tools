@@ -459,10 +459,18 @@ def knowledgebase_steps(b: Board) -> None:
         post_back(admin, b.base, approve_url, action, {**fields, **step})
     ok(int(b.sql(f"SELECT approved FROM {articles} WHERE article_id = ?", (art_id,))[0][0]) == 1,
        "a moderator assigns it to a team, marks it reviewed and approves it")
+    ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
+    # The text places file 7, which is not there; the article needs a file for its text to be checked for files
+    attachments = table("kb_attachments_table")
+    b.php(f"$db->sql_query('INSERT INTO {attachments} ' . $db->sql_build_array('INSERT', ['article_id' => {art_id}, "
+          "'poster_id' => 2, 'is_orphan' => 0, 'physical_filename' => 'kbcheck_other', 'real_filename' => 'other.txt', "
+          "'attach_comment' => '', 'extension' => 'txt', 'mimetype' => 'text/plain', 'filesize' => 0, "
+          "'filetime' => time()]));", check=True)
+    b.purge_cache()
     page = reader.get(article_url, timeout=20)
-    ok(title in page.text, "members can read it once approved")
-    ok(page.status_code == 200 and word in page.text and "gone.txt" in page.text,
+    ok(page.status_code == 200 and word in page.text and "<strong>gone.txt</strong> is not available" in page.text,
        "an inline attachment that is not there does not break the article")
+    b.sql(f"DELETE FROM {attachments} WHERE article_id = ?", (art_id,))
     search = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?keywords={word}&sf=all&cid=0", timeout=20).text
     ok(title in search, "the Knowledge Base search finds it")
     for label, query in (("two words in titles only", f"keywords={title.replace(' ', '+')}&sf=titleonly"),
@@ -498,7 +506,6 @@ def knowledgebase_steps(b: Board) -> None:
        "the edit is saved for approval and the article stays in its category")
 
     # A file of a saved article is deleted through the address the uploader is given
-    attachments = table("kb_attachments_table")
     b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'kb_allow_attachments'")
     b.php("$dir = 'store/phpbbmodders_knowledgebase/files/'; touch($dir . 'kbcheck_file');"
           f"$db->sql_query('INSERT INTO {attachments} ' . $db->sql_build_array('INSERT', ['article_id' => {art_id}, "
