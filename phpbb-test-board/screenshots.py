@@ -688,7 +688,9 @@ def shots_knowledgebase(board: Board, shoot: Shooter, args: argparse.Namespace) 
         shown = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", out)).strip()
         raise RuntimeError(f"the Knowledge Base seed gave no category ids: {shown[:600]}")
     category = json.loads(marker[-1].split(":", 1)[1])
-    article = board.sql("SELECT article_id FROM phpbb_kb_articles WHERE article_title = 'Backing Up Your Board'")[0][0]
+    # The extension's own table name: kb_articles in older builds, pmkb_articles now
+    articles = board.php("echo $phpbb_container->getParameter('tables.articles_table');", check=True).strip()
+    article = board.sql(f"SELECT article_id FROM {articles} WHERE article_title = 'Backing Up Your Board'")[0][0]
     board.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'kb_hierarchical_index'")
     board.purge_cache()
 
