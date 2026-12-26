@@ -350,7 +350,9 @@ def check_restorejumpbox(b: Board) -> None:
 
 def check_knowledgebase(b: Board) -> None:
     """phpbbmodders/knowledgebase: the ACP adds a category (a forged form or move link is refused), a member
-    submits an article that stays hidden until a moderator approves it, then readers see and find it.
+    submits an article that stays hidden until a moderator approves it, then readers see and find it, also
+    with the search's title-only and sort-by-title options. The author edits it from the list of all
+    categories, deletes its attachment there, and deleting the category in the ACP leaves nothing behind.
 
     seed-forum's Knowledge Base fixtures turn on URL rewriting, which PHP's built-in server cannot do on
     phpBB 3.3 (its forms would post to /knowledgebase/... without app.php). The check turns it off for its
@@ -427,7 +429,7 @@ def knowledgebase_steps(b: Board) -> None:
         "ON v.field_id = f.field_id WHERE f.field_required = 1 AND v.enabled = 1 GROUP BY f.field_id")}
     action, fields = form_fields(author.get(page_url, timeout=20).text, "postform")
     body = post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
-                     "message": f"Body with the word {word}.", "submit": "Submit"})
+                     "message": f"Body with the word {word}. [attachment=7]gone.txt[/attachment]", "submit": "Submit"})
     article = b.sql(f"SELECT article_id, approved FROM {articles} WHERE article_title = ?", (title,))
     ok(article and int(article[0][1]) == 0, "a member submits an article, which waits for approval")
     if not article:
@@ -457,9 +459,95 @@ def knowledgebase_steps(b: Board) -> None:
         post_back(admin, b.base, approve_url, action, {**fields, **step})
     ok(int(b.sql(f"SELECT approved FROM {articles} WHERE article_id = ?", (art_id,))[0][0]) == 1,
        "a moderator assigns it to a team, marks it reviewed and approves it")
-    ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
+    page = reader.get(article_url, timeout=20)
+    ok(title in page.text, "members can read it once approved")
+    ok(page.status_code == 200 and word in page.text and "gone.txt" in page.text,
+       "an inline attachment that is not there does not break the article")
     search = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?keywords={word}&sf=all&cid=0", timeout=20).text
     ok(title in search, "the Knowledge Base search finds it")
+    for label, query in (("two words in titles only", f"keywords={title.replace(' ', '+')}&sf=titleonly"),
+                         ("titles sorted by title", f"keywords={word}&sf=all&sr=topics&sk=s&sd=a")):
+        found = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?{query}&cid=0", timeout=20)
+        # Matched words are highlighted one by one, so compare the text without its tags
+        ok(found.status_code == 200 and title in re.sub(r"<[^>]+>", "", found.text),
+           f"the search also works for {label}")
+
+    # The list of all categories has edit links of its own, with no category in them
+    edit = int(b.sql(f"SELECT auth_option_id FROM {options} WHERE auth_option = 'kb_u_edit'")[0][0])
+    b.sql(f"INSERT INTO {groups} (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
+          (registered, cat_id, edit))
+    b.purge_cache()
+    listing = author.get(f"{b.base}/{b.route('knowledgebase/category')}?id=0", timeout=20).text
+    links = [html.unescape(link) for link in re.findall(r'href="([^"]*knowledgebase/posting[^"]*)"', listing)]
+    links = [link for link in links if re.search(r"[?&]mode=edit(&|$)", link) and re.search(rf"[?&]k={art_id}(&|$)", link)]
+    ok(links, "the list of all categories links to the edit form of the author's article")
+    if not links:
+        return
+    page_url = f"{b.base}/" + links[0].lstrip("./")
+    page = author.get(page_url, timeout=20).text
+    ok("This category does not exist" not in page and 'id="postform"' in page,
+       "the edit link in the list of all categories opens the edit form")
+    if 'id="postform"' not in page:
+        return
+    action, fields = form_fields(page, "postform")
+    post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                                                 "message": "An edited body.", "submit": "Submit"})
+    revisions = b.sql(f"SELECT article_body FROM {table('kb_revisions_table')} WHERE article_id = ?", (art_id,))
+    home = b.sql(f"SELECT article_category_id FROM {articles} WHERE article_id = ?", (art_id,))
+    ok(revisions and "An edited body." in revisions[0][0] and int(home[0][0]) == cat_id,
+       "the edit is saved for approval and the article stays in its category")
+
+    # A file of a saved article is deleted through the address the uploader is given
+    attachments = table("kb_attachments_table")
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'kb_allow_attachments'")
+    b.php("$dir = 'store/phpbbmodders_knowledgebase/files/'; touch($dir . 'kbcheck_file');"
+          f"$db->sql_query('INSERT INTO {attachments} ' . $db->sql_build_array('INSERT', ['article_id' => {art_id}, "
+          "'poster_id' => 2, 'is_orphan' => 0, 'physical_filename' => 'kbcheck_file', 'real_filename' => 'check.txt', "
+          "'attach_comment' => '', 'extension' => 'txt', 'mimetype' => 'text/plain', 'filesize' => 0, "
+          "'filetime' => time()]));", check=True)
+    b.purge_cache()
+    attach_id = b.sql(f"SELECT attach_id FROM {attachments} WHERE article_id = ?", (art_id,))[0][0]
+    page = author.get(page_url, timeout=20).text
+    uploader = re.search(r"url: '([^']*knowledgebase/posting[^']*)'", page)
+    ok(uploader, "the edit form gives the uploader its address")
+    if uploader:
+        _, fields = form_fields(page, "postform")
+        time.sleep(1.1)
+        author.post(b.base + "/" + html.unescape(uploader.group(1)).lstrip("./"), headers={
+            "X-PHPBB-USING-PLUPLOAD": "1", "X-Requested-With": "XMLHttpRequest"}, data={
+                "form_token": fields.get("form_token", ""), "creation_time": fields.get("creation_time", ""),
+                "attachment_data[0][attach_id]": attach_id, "attachment_data[0][is_orphan]": "0",
+                "attachment_data[0][real_filename]": "check.txt", "attachment_data[0][attach_comment]": "",
+                "delete_file[0]": "1"}, timeout=20)
+        ok(not b.sql(f"SELECT attach_id FROM {attachments} WHERE attach_id = ?", (attach_id,)),
+           "the author deletes an attachment of the article while editing it")
+
+    # Deleting the category takes its subcategory, their articles and all that belongs to them along
+    sub = name + " sub"
+    page_url = f"{manage}&action=add&parent_id={cat_id}"
+    action, fields = form_fields(admin.get(page_url, timeout=20).text)
+    post_back(admin, f"{b.base}/adm", page_url, action,
+              {**fields, "category_name": sub, "parent": str(cat_id), "parent_id": str(cat_id), "update": "Submit"})
+    rows = b.sql(f"SELECT category_id, parent_id FROM {categories} WHERE category_name = ?", (sub,))
+    ok(rows and int(rows[0][1]) == cat_id, "the ACP adds a subcategory")
+    if not rows:
+        return
+    sub_id = int(rows[0][0])
+    listed, co_authors = table("kb_article_categories_table"), table("kb_article_co_authors_table")
+    b.sql(f"INSERT INTO {groups} (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
+          (registered, sub_id, add))
+    b.sql(f"INSERT INTO {listed} (article_id, category_id) VALUES (?, ?)", (art_id + 100000, sub_id))
+    b.sql(f"INSERT INTO {co_authors} (article_id, author_type, author_ref_id) VALUES (?, 0, 2)", (art_id,))
+    page_url = f"{manage}&action=delete&f={cat_id}"
+    action, fields = form_fields(admin.get(page_url, timeout=20).text)
+    post_back(admin, f"{b.base}/adm", page_url, action,
+              {**fields, "action_posts": "delete", "action_sub_cats": "delete", "update": "Submit"})
+    left = [t for t, column, ids in (
+        (categories, "category_id", (cat_id, sub_id)), (groups, "category_id", (cat_id, sub_id)),
+        (listed, "category_id", (cat_id, sub_id)), (articles, "article_id", (art_id,)),
+        (co_authors, "article_id", (art_id,)), (table("kb_revisions_table"), "article_id", (art_id,)))
+        for value in ids if int(b.sql(f"SELECT COUNT(*) FROM {t} WHERE {column} = ?", (value,))[0][0])]
+    ok(not left, "deleting the category leaves nothing of it behind" + (f": {left}" if left else ""))
 
 
 def check_topicclaim(b: Board) -> None:
