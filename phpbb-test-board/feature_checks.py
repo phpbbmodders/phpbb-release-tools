@@ -350,7 +350,8 @@ def check_restorejumpbox(b: Board) -> None:
 
 def check_knowledgebase(b: Board) -> None:
     """phpbbmodders/knowledgebase: the ACP adds a category (a forged form or move link is refused), a member
-    submits an article that stays hidden until a moderator approves it, then readers see and find it, also
+    submits an article that stays hidden until a moderator approves it (after the review, or directly when
+    the ACP setting says so; the pages name the next step), then readers see and find it, also
     with the search's title-only and sort-by-title options. The author edits it from the list of all
     categories, deletes its attachment there, and deleting the category in the ACP leaves nothing behind.
 
@@ -445,20 +446,103 @@ def knowledgebase_steps(b: Board) -> None:
     ok("You are not authorised" in reader.get(approve_url, timeout=20).text,
        "other members cannot open its approve page")
 
-    # An article is assigned to a KB team and marked reviewed before it can be approved; a board
-    # without a team gets the Administrators group as one
-    teams = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")
-    team_ids = json.loads(teams[0][0]) if teams and teams[0][0] else []
-    if not team_ids:
-        team_ids = [int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'ADMINISTRATORS'")[0][0])]
-        b.php("$phpbb_container->get('config_text')->set('kb_team_groups', " + json.dumps(json.dumps(team_ids)) + ");")
+    # An article is assigned to a KB team and marked reviewed before it can be approved. Without a team the
+    # pages say so; then the Administrators group becomes one on a board that has none
+    def state() -> tuple:
+        row = b.sql(f"SELECT status, approved FROM {articles} WHERE article_id = ?", (art_id,))[0]
+        return int(row[0]), int(row[1])
+
+    def set_teams(ids: list) -> None:
+        b.php("$phpbb_container->get('config_text')->set('kb_team_groups', " + json.dumps(json.dumps(ids)) + ");",
+              check=True)
         b.purge_cache()
-    for step in ({"action": "assign", "team_id": str(team_ids[0])}, {"action": "review"},
-                 {"action": "approve", "skip_message": "1"}):
+
+    def moderate(step: dict) -> None:
         action, fields = form_fields(admin.get(approve_url, timeout=20).text)
         post_back(admin, b.base, approve_url, action, {**fields, **step})
-    ok(int(b.sql(f"SELECT approved FROM {articles} WHERE article_id = ?", (art_id,))[0][0]) == 1,
-       "a moderator assigns it to a team, marks it reviewed and approves it")
+
+    def queue_row() -> str:
+        """The article's row of the queue, wherever it is listed."""
+        text = admin.get(f"{b.base}/{b.route('knowledgebase/queue')}", timeout=20).text
+        return next((row for row in re.findall(r"<tr.*?</tr>", text, re.S) if title in row), "")
+
+    approve_button = 'value="approve"'
+    teams = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")
+    team_ids = json.loads(teams[0][0]) if teams and teams[0][0] else []
+    set_teams([])
+    page = admin.get(approve_url, timeout=20).text
+    queue = admin.get(f"{b.base}/{b.route('knowledgebase/queue')}", timeout=20).text
+    no_team = "because no team has been chosen"
+    ok(no_team in page and no_team in queue and approve_button not in page and 'value="assign"' not in page
+       and 'value="assign"' not in queue_row(), "without a team the queue and the approve page say so")
+    ok("permanently deletes this article" in page, "the approve page warns that Disapprove deletes the article")
+    waiting = state()
+    moderate({"action": "approve", "skip_message": "1"})
+    ok(state() == waiting and waiting[1] == 0, "a new article cannot be approved before its review")
+
+    if not team_ids:
+        team_ids = [int(b.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'ADMINISTRATORS'")[0][0])]
+    set_teams(team_ids)
+    page = admin.get(approve_url, timeout=20).text
+    ok("Assign this article to a team" in page and "Assign this article to a team" in queue_row()
+       and no_team not in page, "a new article says to assign it first")
+    moderate({"action": "assign", "team_id": str(team_ids[0])})
+    page = admin.get(approve_url, timeout=20).text
+    ok("Mark this article reviewed" in page and "Mark this article reviewed" in queue_row()
+       and approve_button not in page, "an assigned article says to mark it reviewed next")
+
+    # The ACP setting: without the review step, the same article can be approved as it is
+    settings_url = f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp-config_module&mode=settings&sid={sid}"
+
+    def save_review_setting(on: bool) -> str:
+        """Submit the ACP configuration page as it stands, with only the review checkbox changed."""
+        text = admin.get(settings_url, timeout=20).text
+        form = re.search(r"(?s)<form[^>]*method=\"post\"[^>]*>.*?</form>", text).group(0)
+        action = html.unescape(re.search(r'<form[^>]*action="([^"]*)"', form).group(1))
+        data = []
+        for tag in re.findall(r"<input[^>]*>", form):
+            field = re.search(r'\bname="([^"]+)"', tag)
+            kind = re.search(r'\btype="([^"]+)"', tag)
+            value = re.search(r'\bvalue="([^"]*)"', tag)
+            if field and field[1] != "require_review" and (kind[1] if kind else "text") not in ("submit", "reset") \
+                    and not (kind and kind[1] in ("checkbox", "radio") and "checked" not in tag):
+                data.append((html.unescape(field[1]), html.unescape(value[1]) if value else ""))
+        for field, inner in re.findall(r'(?s)<select[^>]*\bname="([^"]+)"[^>]*>(.*?)</select>', form):
+            chosen = re.search(r'<option[^>]*value="([^"]*)"[^>]*selected', inner) or re.search(r'value="([^"]*)"', inner)
+            data.append((field, html.unescape(chosen[1]) if chosen else ""))
+        for field, inner in re.findall(r'(?s)<textarea[^>]*\bname="([^"]+)"[^>]*>(.*?)</textarea>', form):
+            data.append((field, html.unescape(inner)))
+        if on:
+            data.append(("require_review", "1"))
+        time.sleep(1.1)
+        url = f"{b.base}/adm/" + action.lstrip("./") if action else settings_url
+        admin.post(url, data=[*data, ("submit", "Submit")], timeout=20)
+        b.purge_cache()
+        return str(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_require_review'")[0][0])
+
+    box = re.search(r'<input[^>]*name="require_review"[^>]*>', admin.get(settings_url, timeout=20).text)
+    ok(box and "checked" in box[0] and save_review_setting(False) == "0",
+       "the ACP setting for the review is on by default and can be switched off")
+    kept = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")[0][0]
+    ok(sorted(json.loads(kept)) == sorted(team_ids), "saving the ACP page keeps the teams")
+    b.sql(f"UPDATE {articles} SET assigned_team_id = 0 WHERE article_id = ?", (art_id,))
+    set_teams([])
+    page = admin.get(approve_url, timeout=20).text
+    ok(approve_button in page and no_team not in page and ">Approve</a>" in queue_row(),
+       "with the review off, a new article offers Approve without any team")
+    ok("You are not authorised" in reader.get(approve_url, timeout=20).text,
+       "other members still cannot open its approve page")
+    moderate({"action": "approve", "skip_message": "1"})
+    ok(state()[1] == 1, "a moderator approves it directly")
+
+    # Back to a waiting article, for the usual way: assigned, reviewed, approved
+    b.sql(f"UPDATE {articles} SET status = ?, approved = 0 WHERE article_id = ?", (waiting[0], art_id))
+    set_teams(team_ids)
+    ok(save_review_setting(True) == "1", "the ACP setting can be switched on again")
+    for step in ({"action": "assign", "team_id": str(team_ids[0])}, {"action": "review"},
+                 {"action": "approve", "skip_message": "1"}):
+        moderate(step)
+    ok(state()[1] == 1, "a moderator assigns it to a team, marks it reviewed and approves it")
     ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
     # The text places file 7, which is not there; the article needs a file for its text to be checked for files
     attachments = table("kb_attachments_table")
@@ -485,9 +569,16 @@ def knowledgebase_steps(b: Board) -> None:
     b.sql(f"INSERT INTO {groups} (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
           (registered, cat_id, edit))
     b.purge_cache()
-    listing = author.get(f"{b.base}/{b.route('knowledgebase/category')}?id=0", timeout=20).text
-    links = [html.unescape(link) for link in re.findall(r'href="([^"]*knowledgebase/posting[^"]*)"', listing)]
-    links = [link for link in links if re.search(r"[?&]mode=edit(&|$)", link) and re.search(rf"[?&]k={art_id}(&|$)", link)]
+    # The list has pages, and a seeded board has many articles
+    per_page = int(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_articles_per_page'")[0][0]) or 10
+    links = []
+    for start in range(0, int(b.sql(f"SELECT COUNT(*) FROM {articles}")[0][0]), per_page):
+        listing = author.get(f"{b.base}/{b.route('knowledgebase/category')}?id=0&start={start}", timeout=20).text
+        links = [html.unescape(link) for link in re.findall(r'href="([^"]*knowledgebase/posting[^"]*)"', listing)]
+        links = [link for link in links
+                 if re.search(r"[?&]mode=edit(&|$)", link) and re.search(rf"[?&]k={art_id}(&|$)", link)]
+        if links:
+            break
     ok(links, "the list of all categories links to the edit form of the author's article")
     if not links:
         return

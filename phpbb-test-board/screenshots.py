@@ -701,8 +701,13 @@ def shots_knowledgebase(board: Board, shoot: Shooter, args: argparse.Namespace) 
     shoot.shot("03-manage-your-articles", f"{kb}/my_articles?sid={{sid}}", admin=True)
     shoot.shot("04-add-article", f"{kb}/posting?id={category['install']}&sid={{sid}}", admin=True)
     shoot.shot("05-approval-queue", f"{kb}/queue?sid={{sid}}", admin=True)
+    waiting = board.sql(f"SELECT MIN(article_id) FROM {articles} WHERE status = 0")[0][0]
+    if waiting is not None:
+        shoot.shot("19-approve-page", f"{kb}/approve?id={waiting}&sid={{sid}}", admin=True)
     shoot.shot("06-search-results", f"{kb}/search?keywords=backup&sid={{sid}}", admin=True)
     shoot.shot("07-acp-configuration", acp.format("config", "settings"), admin=True, full_page=True)
+    shoot.shot("20-acp-review-setting", acp.format("config", "settings"), admin=True,
+               selector="fieldset:has(#require_review)")
     shoot.shot("09-board-search-kb-block", "search.php?keywords=backup&sid={sid}", admin=True)
     shoot.shot("10-advanced-search-option", "search.php?sid={sid}", admin=True, selector=".panel:has(#kb_also)")
     shoot.shot("11-acp-search-settings", acp.format("search", "index"), admin=True, full_page=True)
