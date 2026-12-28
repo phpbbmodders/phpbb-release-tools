@@ -19,19 +19,26 @@ stretched images, JavaScript errors, files that fail to load, files loaded
 from another site, language keys or template code shown as text, repeated
 ids, and sideways scrolling on the phone. A phpBB page with a problem is
 opened again with the extension disabled: a problem that is still there is
-phpBB's own and is listed, but does not fail the run.
+phpBB's own and is listed, but does not fail the run. A page with a file that
+did not load is opened a second time, as a busy computer can cause that too.
 
-It then tries every choice of the settings on the extension's ACP pages
-(yes/no, checkboxes and lists) and reloads the board pages and routes with
-each. With --odd-input it also sends bad values to the extension's routes,
-modules and ACP text fields.
+It then finds the settings on the extension's ACP pages (yes/no, checkboxes
+and lists) by saving the forms and reading what changed in phpBB's config
+table, and reloads the board pages and routes with every choice. With
+--odd-input it also sends bad values to the extension's routes, modules and
+ACP text fields.
+
+It never follows a page to another site. Such pages, routes that need
+parameters, routes that refuse the visitor and modules that phpBB hides are
+listed at the end: they need a look by hand, or an address given as LABEL=URL.
 
 The pictures and an index.html showing them all go in the output folder. The
 script cannot tell whether a page looks right: open index.html and look at
 every picture. See docs/release-checklist.md for the whole release check.
 
-Settings are put back afterwards. --odd-input can leave other data behind
-(an ACP form that adds something really adds it), so use a disposable board.
+Settings are put back afterwards, but saving forms can leave other data
+behind, above all with --odd-input (an ACP form that adds something really
+adds it), so use a disposable board.
 
 Exit status: 0 nothing found, 1 a problem was found or a page could not be
 opened, 2 bad arguments.
@@ -44,7 +51,7 @@ import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _venv import ensure_venv  # noqa: E402
@@ -68,6 +75,12 @@ RAW_HTML = f'<b class="{RAW_MARK}">x</b>"\'&'
 ODD_ROUTE_VALUES = ("0", "-1", "99999999999999999999", "abc", "%27", f"%3Cb%20class=%22{RAW_MARK}%22%3E",
                     "..%2F..%2Fconfig.php")
 ODD_QUERIES = ("start=-5", "start=99999999999999999999", "action=page_tour", "id=abc", "id=99999999")
+# What a route answers when it needs a parameter or doesn't let the visitor in
+REFUSED = tuple(f"HTTP {status}" for status in (400, 401, 403, 404, 405))
+# phpBB's answer for a module whose own conditions, such as a setting, hide it
+MODULE_OFF = "Module not accessible"
+NOT_LOADED = ("file does not load", "could not be opened")
+MAX_REDIRECTS = 10
 INDEX_MARK = '<meta name="generator" content="page_tour.py">'
 ODD_FIELD_VALUES = ("", "0", "-1", "99999999999999999999", RAW_HTML, "é" * 300)
 
@@ -90,19 +103,40 @@ PAGE_STATE = """() => {
     };
 }"""
 
-# Choices of every yes/no, checkbox and list field, and the names of the text
-# fields, in the forms of an ACP page's own content.
-FORM_STATE = """() => {
+# The forms of an ACP page's own content: the choices of every yes/no, checkbox
+# and list field with the value it has now, the names of the text fields, and
+# whether it has phpBB's usual submit button. Names ending in [] are lists of
+# marked rows, not settings.
+FORM_STATE = """() => [...document.querySelectorAll('#main form')].map(form => {
     const choices = {}, text = [];
-    for (const el of document.querySelectorAll('#main form [name]')) {
-        if (el.disabled) continue;
-        if (el.type === 'radio') (choices[el.name] ??= []).push(el.value);
-        else if (el.type === 'checkbox') choices[el.name] = ['0', el.value];
-        else if (el.tagName === 'SELECT' && !el.multiple) choices[el.name] = [...el.options].map(o => o.value);
-        else if (el.tagName === 'TEXTAREA' || ['text', 'number', 'search', 'url', 'email', 'tel'].includes(el.type))
+    for (const el of form.elements) {
+        if (el.disabled || !el.name) continue;
+        const marked = el.name.endsWith('[]');
+        if (el.type === 'radio' && !marked) {
+            const field = choices[el.name] ??= {values: [], now: null};
+            field.values.push(el.value);
+            if (el.checked) field.now = el.value;
+        }
+        else if (el.type === 'checkbox' && !marked)
+            choices[el.name] = {values: ['0', el.value], now: el.checked ? el.value : '0'};
+        else if (el.type === 'select-one' && !marked)
+            choices[el.name] = {values: [...el.options].map(o => o.value), now: el.value};
+        else if (['textarea', 'text', 'number', 'search', 'url', 'email', 'tel'].includes(el.type))
             text.push(el.name);
     }
-    return {choices, text};
+    return {choices, text, submit: [...form.elements].some(e => e.type === 'submit' && e.name === 'submit')};
+})"""
+
+# Saves one form, with one choice changed when a name is given
+SAVE_FORM = """([number, name, value]) => {
+    const form = document.querySelectorAll('#main form')[number];
+    form.noValidate = true;
+    for (const el of form.elements) {
+        if (!name || el.name !== name) continue;
+        if (el.type === 'radio' || el.type === 'checkbox') el.checked = el.value === value;
+        else if (el.type === 'select-one') el.value = value;
+    }
+    form.requestSubmit([...form.elements].find(e => e.type === 'submit' && e.name === 'submit'));
 }"""
 
 SUBMIT_FIELD = """([name, value]) => {
@@ -125,6 +159,7 @@ class Page(NamedTuple):
     who: str
     core: bool = False
     click: str = ""
+    route: bool = False
 
 
 class Tour:
@@ -139,11 +174,19 @@ class Tour:
         self.contexts: dict = {}
         self.shots: list = []
         self.problems: list = []
+        self.by_hand: list = []
+        self.away: dict = {}
 
     def problem(self, text: str) -> None:
         """Print and remember a problem that fails the run."""
         print(f"  [PROBLEM] {text}")
         self.problems.append(text)
+
+    def check_by_hand(self, text: str) -> None:
+        """Print and remember something the tour could not check itself."""
+        if text not in self.by_hand:
+            print(f"  [by hand] {text}")
+            self.by_hand.append(text)
 
     def login(self, member_password: str) -> None:
         """Log the member and the admin (with the ACP unlocked) in."""
@@ -174,8 +217,51 @@ class Tour:
         """Return the page's address, with the visitor's session id filled in."""
         return f"{self.board.base}/{page.url.replace('{sid}', self.sessions[page.who][1])}"
 
+    def get(self, who: str, url: str) -> requests.Response:
+        """Load a page without a browser, following redirects within the board only.
+
+        An address on another site is remembered in self.away and not opened.
+        """
+        session, sid = self.sessions[who]
+        self.away.pop((who, url), None)
+        resp = session.get(f"{self.board.base}/{url.replace('{sid}', sid)}", timeout=60, allow_redirects=False)
+        for _ in range(MAX_REDIRECTS):
+            target = session.get_redirect_target(resp)
+            if not target:
+                return resp
+            target = urljoin(resp.url, target)
+            address = urlsplit(target)
+            if address.netloc != urlsplit(self.board.base).netloc:
+                self.away[(who, url)] = f"{address.scheme}://{address.netloc}{address.path}"
+                return resp
+            resp = session.get(target, timeout=60, allow_redirects=False)
+        raise requests.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
+
+    def leads_away(self, page: Page) -> str:
+        """Return the address on another site this page redirects to, or ''."""
+        try:
+            self.get(page.who, page.url)
+        except requests.RequestException:
+            # The browser opens it next and reports what is wrong
+            return ""
+        return self.away.get((page.who, page.url), "")
+
     def look(self, page: Page, width: str, picture: str = "") -> list:
-        """Open one page and return what is wrong with it; save a picture when given a name."""
+        """Open one page and return what is wrong with it; save a picture when given a name.
+
+        A page with a file that did not load is opened once more, and only
+        what is wrong the second time counts.
+        """
+        found = self.open_page(page, width, picture)
+        if any(item.startswith(NOT_LOADED) for item in found):
+            first, found = found, self.open_page(page, width, picture)
+            for item in first:
+                if item not in found:
+                    print(f"  [gone the second time] {page.who} {page.label} ({width}): {item}")
+        return found
+
+    def open_page(self, page: Page, width: str, picture: str) -> list:
+        """Open one page once; see look()."""
         tab = self.tab(page.who, width)
         found: list = []
         own = urlsplit(self.board.base).netloc
@@ -184,6 +270,11 @@ class Tour:
             if resp.status >= 400 and not (resp.request.is_navigation_request()
                                            and resp.request.frame == tab.main_frame):
                 found.append(f"file does not load (HTTP {resp.status}): {resp.url}")
+
+        def failed(req) -> None:
+            # The browser itself aborts what a page no longer needs
+            if req.failure and "ERR_ABORTED" not in req.failure and not req.is_navigation_request():
+                found.append(f"file does not load ({req.failure}): {req.url}")
 
         def request(req) -> None:
             address = urlsplit(req.url)
@@ -194,7 +285,7 @@ class Tour:
             if message.type == "error" and "Failed to load resource" not in message.text:
                 found.append(f"browser console error: {message.text[:160]}")
 
-        handlers = {"response": response, "request": request, "console": console,
+        handlers = {"response": response, "request": request, "requestfailed": failed, "console": console,
                     "pageerror": lambda error: found.append(f"JavaScript error: {str(error)[:160]}")}
         for event, handler in handlers.items():
             tab.on(event, handler)
@@ -206,7 +297,10 @@ class Tour:
                 tab.wait_for_timeout(FORM_WAIT_MS * 2)
                 with tab.expect_navigation():
                     tab.click(page.click)
-            found += [f"error on the page: {m[:160]}" for m in ERROR_TEXT.findall(tab.inner_text("body"))]
+            text = tab.inner_text("body")
+            if not page.core and MODULE_OFF in text:
+                return [MODULE_OFF]
+            found += [f"error on the page: {m[:160]}" for m in ERROR_TEXT.findall(text)]
             state = tab.evaluate(PAGE_STATE)
             over = state.pop("over")
             if page.core and page.label == "acp index":
@@ -219,7 +313,8 @@ class Tour:
             if picture:
                 name = re.sub(r"[^A-Za-z0-9._-]+", "-", picture) + ".png"
                 tab.screenshot(path=str(self.out / name), full_page=True)
-                self.shots.append((name, picture))
+                if (name, picture) not in self.shots:
+                    self.shots.append((name, picture))
         except PlaywrightError as e:
             found.append(f"could not be opened: {str(e).splitlines()[0][:160]}")
         finally:
@@ -229,11 +324,13 @@ class Tour:
 
     def fetch(self, who: str, url: str) -> str:
         """Load a page without a browser; return what is wrong with it, or ''."""
-        session, sid = self.sessions[who]
         try:
-            resp = session.get(f"{self.board.base}/{url.replace('{sid}', sid)}", timeout=60)
+            resp = self.get(who, url)
         except requests.RequestException as e:
             return f"no answer: {type(e).__name__}"
+        if (who, url) in self.away:
+            self.check_by_hand(f"{who} {url.split('?')[0]} leads to another site: {self.away[(who, url)]}")
+            return ""
         match = ERROR_TEXT.search(resp.text)
         if resp.status_code >= 500 or match:
             return f"HTTP {resp.status_code} {match.group(0)[:160] if match else ''}".strip()
@@ -285,8 +382,9 @@ def core_pages(board: SeedBoard) -> list:
     return pages + [Page(label, url, "admin", True) for label, url in admin]
 
 
-def ext_routes(board: SeedBoard, target: Path) -> tuple:
+def ext_routes(tour: Tour, target: Path) -> tuple:
     """Return the extension's GET routes as (label and URL pairs, templates of routes with parameters)."""
+    board = tour.board
     routing = target / "config/routing.yml"
     plain, templates = [], []
     for name, route in ((yaml.safe_load(routing.read_text()) if routing.is_file() else None) or {}).items():
@@ -302,7 +400,7 @@ def ext_routes(board: SeedBoard, target: Path) -> tuple:
         if all(p in defaults for p in params):
             plain.append((f"route {name}", board.route(re.sub(r"\{(\w+)\}", lambda m: str(defaults[m[1]]), path))))
         else:
-            print(f"  [note] route {name} (/{path}) needs parameters: give it as LABEL=URL to have it opened")
+            tour.check_by_hand(f"route {name} (/{path}) needs parameters: give it as LABEL=URL to have it opened")
     return plain, templates
 
 
@@ -322,37 +420,143 @@ def set_config(board: SeedBoard, values: dict) -> None:
               " { $config->set($n, $v); }", check=True)
 
 
-def read_forms(tour: Tour, pages: list, config: dict) -> tuple:
-    """Read the ACP forms on these pages.
+class BoardConfig:
+    """phpBB's config table: what it held at the start, and what changed since."""
 
-    Returns the settings found, as {setting: [values]}, and the text fields,
-    as (page, field name) pairs. A field is a setting when phpBB's config
-    table has its name, written as NAME or config[NAME].
+    def __init__(self, board: SeedBoard) -> None:
+        self.board = board
+        rows = board.sql("SELECT config_name, config_value, is_dynamic FROM phpbb_config")
+        self.start = {name: str(value) for name, value, _ in rows}
+        # Counters and times phpBB changes by itself
+        self.moving = {name for name, _, dynamic in rows if str(dynamic) == "1"}
+
+    def changed(self, base: dict) -> dict:
+        """Return the settings that differ from base, with their new values."""
+        rows = self.board.sql("SELECT config_name, config_value FROM phpbb_config")
+        return {name: str(value) for name, value in rows
+                if name not in self.moving and base.get(name) != str(value)}
+
+    def restore(self, base: dict) -> None:
+        """Put every setting that differs from base back."""
+        values = {name: base[name] for name in self.changed(base) if name in base}
+        if values:
+            set_config(self.board, values)
+
+    def named_like(self, field: str) -> list:
+        """Return the settings a form field may save: NAME, config[NAME] or PREFIX_NAME."""
+        name = re.sub(r"^config\[(\w+)\]$", r"\1", field)
+        return [key for key in self.start if key == name or key.endswith(f"_{name}")]
+
+
+def save_form(tour: Tour, page: Page, number: int, name: str = "", value: str = "") -> None:
+    """Save one form of an ACP page, with one choice changed when a name is given."""
+    tab = tour.tab("admin", "desktop")
+    tab.goto(tour.full_url(page), wait_until="load")
+    tab.wait_for_timeout(FORM_WAIT_MS)
+    with tab.expect_navigation(wait_until="load"):
+        tab.evaluate(SAVE_FORM, [number, name, value])
+
+
+def learn_settings(tour: Tour, config: BoardConfig, page: Page, number: int, choices: dict) -> tuple:
+    """Save a form with each choice and read which settings change.
+
+    Returns ({setting: [values]}, states, fields that changed no setting).
+    states holds (label, {setting: value}) for a choice that changes several
+    settings at once.
     """
     settings: dict = {}
+    states: list = []
+    unknown: list = []
+    # Saving can fill in settings nobody changed, and some change with every save
+    save_form(tour, page, number)
+    base = {**config.start, **config.changed(config.start)}
+    save_form(tour, page, number)
+    noise = set(config.changed(base))
+    for name, field in choices.items():
+        others = [value for value in dict.fromkeys(field["values"]) if value != field["now"]]
+        known = False
+        for n, value in enumerate(others):
+            save_form(tour, page, number, name, value)
+            changes = {key: new for key, new in config.changed(base).items() if key not in noise}
+            if not changes:
+                # It may have been saved somewhere else than in phpBB's config table
+                if field["now"] is not None:
+                    save_form(tour, page, number, name, field["now"])
+                continue
+            known = True
+            config.restore(base)
+            if len(changes) > 1:
+                states.append((f"{name}={value}", changes))
+                continue
+            (key, saved), = changes.items()
+            values = settings.setdefault(key, [base.get(key, "")])
+            values.append(saved)
+            if saved == value:
+                # Saved as it is in the list, so the other choices need no saving
+                values += others[n + 1:]
+                break
+        if not known and others:
+            unknown.append(name)
+    return settings, states, unknown
+
+
+def read_forms(tour: Tour, pages: list, config: BoardConfig) -> tuple:
+    """Read the ACP forms on these pages.
+
+    Returns the settings found, as {setting: [values]}, the states that change
+    several settings at once, and the text fields, as (page, field name)
+    pairs. A form is saved to learn its settings when it has phpBB's usual
+    submit button and a field named like a setting; other forms may add or
+    delete things, so they are left alone.
+    """
+    settings: dict = {}
+    states: list = []
     fields: list = []
     for page in pages:
+        if (page.who, page.url) in tour.away:
+            continue
         tab = tour.tab("admin", "desktop")
         tab.goto(tour.full_url(page), wait_until="load")
-        state = tab.evaluate(FORM_STATE)
-        for name, values in state["choices"].items():
-            setting = re.sub(r"^config\[(\w+)\]$", r"\1", name)
-            if setting in config:
-                settings[setting] = list(dict.fromkeys(values))
-        fields += [(page, name) for name in dict.fromkeys(state["text"])]
-    return settings, fields
+        forms = tab.evaluate(FORM_STATE)
+        fields += [(page, name) for name in dict.fromkeys(name for form in forms for name in form["text"])]
+        for number, form in enumerate(forms):
+            choices = form["choices"]
+            if not choices:
+                continue
+            likely = {key for name in [*choices, *form["text"]] for key in config.named_like(name)}
+            if not form["submit"] or not likely:
+                print(f"  [note] {page.label}: no settings among {', '.join(choices)}")
+                continue
+            config.moving -= likely
+            try:
+                found, several, unknown = learn_settings(tour, config, page, number, choices)
+            except PlaywrightError as e:
+                tour.check_by_hand(f"{page.label}: its form could not be saved: {str(e).splitlines()[0][:160]}")
+                continue
+            finally:
+                config.restore(config.start)
+            for key, values in found.items():
+                settings[key] = list(dict.fromkeys([*settings.get(key, []), *values]))
+            states += several
+            if found:
+                print(f"  [settings] {page.label}: {', '.join(found)}")
+            if unknown:
+                tour.check_by_hand(f"{page.label}: changing {', '.join(unknown)} and saving changes no setting")
+    return settings, states, fields
 
 
 def setting_states(settings: dict, config: dict) -> list:
     """Return (label, {setting: value}) for each choice, then all on and all off."""
     states = [(f"{name}={value}", {name: value}) for name, values in settings.items() for value in values
-              if value != config[name]]
-    switches = [name for name, values in settings.items() if set(values) == {"0", "1"}]
+              if value != config.get(name)]
+    # A checkbox that is off may be saved as nothing
+    switches = {name: "" if "" in values else "0" for name, values in settings.items()
+                if set(values) in ({"0", "1"}, {"", "1"})}
     if len(switches) > 1:
-        states += [(f"every yes-no setting {word}", dict.fromkeys(switches, value))
-                   for word, value in (("on", "1"), ("off", "0"))]
+        states += [("every yes-no setting on", dict.fromkeys(switches, "1")),
+                   ("every yes-no setting off", dict(switches))]
         # A setting that only works while another one is off, or on its own
-        states += [(f"only {name} on", {s: str(int(s == name)) for s in switches}) for name in switches]
+        states += [(f"only {name} on", {**switches, name: "1"}) for name in switches]
     return states
 
 
@@ -360,9 +564,24 @@ def tour_pages(tour: Tour, pages: list) -> dict:
     """Open every page at both widths; return the problems of phpBB's pages for a second look."""
     suspects: dict = {}
     for page in pages:
-        for width in VIEWPORTS:
+        away = tour.leads_away(page)
+        if away and page.core:
+            tour.problem(f"{page.who} {page.label} sends the visitor to another site: {away}")
+        elif away:
+            tour.check_by_hand(f"{page.who} {page.label} leads to another site: {away}")
+        for width in VIEWPORTS if not away else ():
             found = tour.look(page, width, f"{page.who} {page.label} {width}")
-            if not found:
+            refused = [item for item in found if page.route and item in REFUSED]
+            if refused:
+                tour.check_by_hand(f"{page.who} {page.label} answers {refused[0]}: right if it needs a permission "
+                                   "or an address; give one that works as LABEL=URL")
+                found = [item for item in found if item not in refused]
+            if refused and not found:
+                continue
+            if found == [MODULE_OFF]:
+                tour.check_by_hand(f"{page.who} {page.label} is hidden by phpBB (\"{MODULE_OFF}\"): right if the "
+                                   "extension only shows it sometimes; open it then")
+            elif not found:
                 print(f"  [ok] {page.who} {page.label} ({width})")
             elif page.core:
                 suspects[(page, width)] = found
@@ -397,21 +616,22 @@ def judge_suspects(tour: Tour, ext: str, suspects: dict) -> None:
 
 
 def working_pages(tour: Tour, pages: list) -> list:
-    """Return the pages that work as the board is now, so a page that is already broken isn't reported again."""
+    """Return the pages that work as the board is now, so a page that already fails is not reported again."""
     working = []
     for page in pages:
         if page.click:
             continue
         found = tour.fetch(page.who, page.url)
         if found:
-            print(f"  [skip] {page.who} {page.label} is already broken: {found}")
+            print(f"  [skip] {page.who} {page.label} does not work as the board is now: {found}")
         else:
             working.append(page)
     return working
 
 
-def try_settings(tour: Tour, states: list, pages: list, shot_labels: list, before: dict) -> None:
+def try_settings(tour: Tour, states: list, pages: list, shot_labels: list, config: BoardConfig) -> None:
     """Reload the board pages with each state of the settings; put the settings back afterwards."""
+    before = {name: config.start[name] for _, values in states for name in values if name in config.start}
     pages = working_pages(tour, pages)
     try:
         for label, values in states:
@@ -424,14 +644,16 @@ def try_settings(tour: Tour, states: list, pages: list, shot_labels: list, befor
             if not bad:
                 print(f"  [ok] {label}")
             for page in pages:
-                if page.label in shot_labels:
+                if page.label in shot_labels and (page.who, page.url) not in tour.away:
                     for item in tour.look(page, "desktop", f"{label} {page.who} {page.label}"):
                         print(f"  [look] with {label}, {page.who} {page.label}: {item}")
     finally:
         set_config(tour.board, before)
+        config.restore(config.start)
 
 
-def try_odd_input(tour: Tour, templates: list, modules: list, fields: list, pages: list, before: dict) -> None:
+def try_odd_input(tour: Tour, templates: list, modules: list, fields: list, pages: list,
+                  config: BoardConfig) -> None:
     """Send bad values to the extension's routes, modules and ACP text fields."""
     pages = working_pages(tour, pages)
     modules = working_pages(tour, modules)
@@ -473,7 +695,7 @@ def try_odd_input(tour: Tour, templates: list, modules: list, fields: list, page
             except PlaywrightError as e:
                 tour.problem(f"{what}: no answer: {str(e).splitlines()[0][:160]}")
         # A bad value one field accepted must not spoil the next field's test
-        set_config(tour.board, before)
+        config.restore(config.start)
         if len(tour.problems) == problems:
             print(f"  [ok] {page.label}, field {field}: {len(ODD_FIELD_VALUES)} odd values")
 
@@ -496,16 +718,16 @@ def parse_ext(name: str) -> str:
 def run(tour: Tour, ext: str, args: argparse.Namespace) -> None:
     """Run every part of the tour for one extension."""
     board = tour.board
-    config = {name: str(value) for name, value in board.sql("SELECT config_name, config_value FROM phpbb_config")}
+    config = BoardConfig(board)
     for name, _ in args.setting:
-        if name not in config:
+        if name not in config.start:
             raise SystemExit(f"error: --setting {name}: the board has no such setting")
-    routes, templates = ext_routes(board, board.root / "ext" / ext)
+    routes, templates = ext_routes(tour, board.root / "ext" / ext)
     modules = ext_modules(board, ext.replace("/", "\\") + "\\")
     core = core_pages(board)
     extra = [Page(label, url, who) for label, url in args.pages
              for who in (("admin",) if "{sid}" in url else ("guest", "member"))]
-    route_pages = [Page(label, url, who) for label, url in routes for who in ("guest", "member")]
+    route_pages = [Page(label, url, who, route=True) for label, url in routes for who in ("guest", "member")]
 
     print("-- every page")
     suspects = tour_pages(tour, core + route_pages + modules + extra)
@@ -514,21 +736,21 @@ def run(tour: Tour, ext: str, args: argparse.Namespace) -> None:
     for error in errors[:10]:
         tour.problem(f"PHP error log: {error[:300]}")
 
+    print("-- the settings on the extension's ACP pages")
     acp = [p for p in modules + extra if p.who == "admin" and p.url.startswith("adm/")]
-    settings, fields = read_forms(tour, acp, config)
+    settings, several, fields = read_forms(tour, acp, config)
     settings.update(dict(args.setting))
     front = [p for p in core if p.who != "admin"] + route_pages + [p for p in extra if p.who != "admin"]
-    names = {re.sub(r"^config\[(\w+)\]$", r"\1", field) for _, field in fields} | set(settings)
-    before = {name: config[name] for name in names if name in config}
-    if settings:
-        print(f"-- every choice of {len(settings)} setting(s)")
-        try_settings(tour, setting_states(settings, config), front, args.setting_shots, before)
+    states = setting_states(settings, config.start) + several
+    if states:
+        print(f"-- {len(states)} states of the settings")
+        try_settings(tour, states, front, args.setting_shots, config)
     if args.odd_input:
         print("-- odd input")
         try:
-            try_odd_input(tour, templates, modules, fields, front, before)
+            try_odd_input(tour, templates, modules, fields, front, config)
         finally:
-            set_config(board, before)
+            config.restore(config.start)
     for error in sorted(set(board.php_errors()) - set(errors))[:10]:
         tour.problem(f"PHP error log: {error[:300]}")
 
@@ -565,6 +787,8 @@ def main() -> int:
     ap.add_argument("--seed-forum", metavar="DIR", default=str(Path(__file__).resolve().parents[2] / "seed-forum"),
                     help="seed-forum checkout (default: seed-forum next to this repository)")
     args = ap.parse_args()
+    # Show each line at once, also when the output goes to a file
+    sys.stdout.reconfigure(line_buffering=True)
 
     out = Path(args.out).expanduser().resolve()
     index = out / "index.html"
@@ -606,6 +830,10 @@ def main() -> int:
                 browser.close()
     finally:
         board.php(remove_member, check=True)
+    if tour.by_hand:
+        print(f"== {len(tour.by_hand)} thing(s) to check by hand:")
+        for item in tour.by_hand:
+            print(f"  {item}")
     print(f"== {len(tour.problems)} problem(s), {len(tour.shots)} pictures to look at: {out / 'index.html'}")
     return 1 if tour.problems else 0
 
