@@ -253,6 +253,32 @@ Scans an extension's or style's templates (`styles/`, `adm/style/`, or a style's
 
 In ACP templates (`adm/style/`) use `aria-label` instead of the span: the ACP style has no `sr-only` class, so the text would show. A `title` on the icon itself, phpBB's ACP pattern, counts as the tooltip, and a link around an image with alt text passes. Problems are printed as `FILE:LINE: message`, and the exit status is 1 if there are any. It needs no board and only Python's standard library.
 
+### `page_tour.py`: open every page and look at it
+
+```bash
+phpbb-test-board/page_tour.py vendor/name -s path/to/seeded-board -p PORT -o DIR [-i] ['LABEL=URL' ...]
+```
+
+Opens every page the extension can touch, in Chromium at a desktop and a phone width, and saves a picture of each. The board is an installed [seed-forum](https://github.com/phpbbmodders/seed-forum) board with the extension enabled, such as one kept by `db-matrix.sh --keep`. The pages are:
+- phpBB's own pages that extensions often change, as a guest, as a new member and as the admin;
+- the extension's routes that need no parameters, and its ACP, MCP and UCP modules in every mode;
+- pages you add as `LABEL=URL`, such as a route with parameters or an ACP edit form. A URL with `{sid}` opens as the admin with the ACP unlocked, any other as a guest and as a member.
+
+It reports server errors, debug notices, PHP log entries, broken or stretched images, JavaScript errors, files that don't load or come from another site, language keys or template code shown as text, repeated ids, and sideways scrolling on the phone. When one of phpBB's own pages has a problem, the script disables the extension and opens the page again: a problem that is still there is listed as phpBB's own and doesn't fail the run.
+
+Then it finds the yes/no, checkbox and list settings on the extension's ACP pages and reloads the board pages and routes with every choice, all on, all off, and each one on alone. `-t`/`--setting NAME=VALUE,VALUE` adds values for a setting with a text field. `-l`/`--setting-shots LABEL` also saves a picture of that page with each choice.
+
+With `-i`/`--odd-input` it also sends bad values to the extension's routes, modules and ACP text fields: empty, negative, very large, very long and HTML.
+
+```bash
+phpbb-test-board/page_tour.py phpbbmodders/nationalflags -s ~/boards/33-sqlite -p 8130 -o ~/tour-33 -i -l profile \
+  -t flags_num_display=1,100 'one flag=app.php/flags/US'
+```
+
+**Open `index.html` in the output folder and look at every picture.** The script can't tell whether a page looks right. The [release checklist](../docs/release-checklist.md) has the whole process.
+
+Settings are put back and the temporary member is deleted afterwards. `--odd-input` submits real forms and can leave data behind, so use a disposable board and rebuild it afterwards. A run with `-i` takes three to nine minutes, depending on the board and how busy the computer is. The exit status is 1 if there is any problem.
+
 ### `page_a11y.py`: automated accessibility checks on a running board
 
 ```bash
