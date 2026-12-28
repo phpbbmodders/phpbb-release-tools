@@ -423,7 +423,7 @@ def knowledgebase_steps(b: Board) -> None:
     b.login(author, "kbauthor" + suffix, author_pw)
     b.login(reader, "kbreader" + suffix, reader_pw)
     title, word = "Check article " + secrets.token_hex(3), "kbcheck" + secrets.token_hex(4)
-    page_url = f"{b.base}/{b.route('knowledgebase/posting')}?id={cat_id}"
+    page_url = page_url_new = f"{b.base}/{b.route('knowledgebase/posting')}?id={cat_id}"
     # Required custom fields (seed-forum's fixtures have some) get their first enabled value
     required = {f"field_values[{field_id}][]": str(value_id) for field_id, value_id in b.sql(
         f"SELECT f.field_id, MIN(v.value_id) FROM {fields_table} f JOIN {values_table} v "
@@ -520,11 +520,19 @@ def knowledgebase_steps(b: Board) -> None:
         b.purge_cache()
         return str(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_require_review'")[0][0])
 
+    acp = f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp"
+    page = admin.get(f"{acp}-logs_module&mode=logs&start=99999999999999999999&sid={sid}", timeout=60)
+    ok(page.status_code == 200 and 'name="mark[]"' in page.text, "a page number past the end of the log shows its last page")
+    page = admin.get(f"{acp}-search_module&mode=index&action=unknown&sid={sid}", timeout=20).text
+    ok("No action specified" in page and "General Error" not in page, "an unknown search index action gives a normal message")
+    size_before = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_max_filesize'")[0][0]
     box = re.search(r'<input[^>]*name="require_review"[^>]*>', admin.get(settings_url, timeout=20).text)
     ok(box and "checked" in box[0] and save_review_setting(False) == "0",
        "the ACP setting for the review is on by default and can be switched off")
     kept = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")[0][0]
     ok(sorted(json.loads(kept)) == sorted(team_ids), "saving the ACP page keeps the teams")
+    size = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_max_filesize'")[0][0]
+    ok(str(size) == str(size_before) and int(size_before) >= 1024, "saving the ACP page keeps the maximum file size")
     b.sql(f"UPDATE {articles} SET assigned_team_id = 0 WHERE article_id = ?", (art_id,))
     set_teams([])
     page = admin.get(approve_url, timeout=20).text
@@ -544,6 +552,37 @@ def knowledgebase_steps(b: Board) -> None:
         moderate(step)
     ok(state()[1] == 1, "a moderator assigns it to a team, marks it reviewed and approves it")
     ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
+
+    # A waiting article saved in the same second as a published one: only the published one is the "last article"
+    second = "Second article " + secrets.token_hex(3)
+    action, fields = form_fields(author.get(page_url_new, timeout=20).text, "postform")
+    post_back(author, b.base, page_url_new, action, {**fields, **required, "subject": second, "descr": "A check",
+              "message": "Second", "submit": "Submit"})
+    parent_name = "KB parent " + secrets.token_hex(3)
+    b.php(f"$db->sql_query('INSERT INTO {categories} ' . $db->sql_build_array('INSERT', ['category_name' => '{parent_name}', "
+          "'category_details' => '', 'category_parents' => '', 'parent_id' => 0, "
+          "'left_id' => 90001, 'right_id' => 90004, 'number_articles' => 0]));",
+          check=True)
+    parent_id = int(b.sql(f"SELECT category_id FROM {categories} WHERE category_name = ?", (parent_name,))[0][0])
+    b.sql(f"UPDATE {articles} SET article_date = (SELECT d FROM (SELECT article_date AS d FROM {articles} "
+          f"WHERE article_id = ?) x) WHERE article_title = ?", (art_id, second))
+    b.sql(f"UPDATE {articles} SET approved = 1, status = 2 WHERE article_title = ?", (second,))
+    b.sql(f"UPDATE {articles} SET approved = 0, status = ? WHERE article_id = ?", (waiting[0], art_id))
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'kb_hierarchical_index'")
+    b.purge_cache()
+    page = reader.get(f"{b.base}/{b.route('knowledgebase')}", timeout=20).text
+    ok(second in page and title not in page, "the index does not name a waiting article as the last one")
+    b.sql(f"UPDATE {categories} SET parent_id = ? WHERE category_id = ?", (parent_id, cat_id))
+    b.purge_cache()
+    page = reader.get(f"{b.base}/{b.route('knowledgebase/category')}?id={parent_id}", timeout=20).text
+    ok(second in page and title not in page, "nor does the list of subcategories")
+    b.sql(f"UPDATE {categories} SET parent_id = 0 WHERE category_id = ?", (cat_id,))
+    b.sql(f"DELETE FROM {categories} WHERE category_id = ?", (parent_id,))
+    b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'kb_hierarchical_index'")
+    b.sql(f"DELETE FROM {articles} WHERE article_title = ?", (second,))
+    b.sql(f"UPDATE {articles} SET approved = 1, status = 2 WHERE article_id = ?", (art_id,))
+    b.purge_cache()
+
     # The text places file 7, which is not there; the article needs a file for its text to be checked for files
     attachments = table("kb_attachments_table")
     b.php(f"$db->sql_query('INSERT INTO {attachments} ' . $db->sql_build_array('INSERT', ['article_id' => {art_id}, "
@@ -563,6 +602,30 @@ def knowledgebase_steps(b: Board) -> None:
         # Matched words are highlighted one by one, so compare the text without its tags
         ok(found.status_code == 200 and title in re.sub(r"<[^>]+>", "", found.text),
            f"the search also works for {label}")
+
+    # A long BBCode article: the results show its start as text, not as code
+    long_word = "kblong" + secrets.token_hex(4)
+    b.php("$text = '[b]" + long_word + "[/b] ' . str_repeat('plain words ', 60); $uid = $bitfield = ''; $flags = 0;"
+          "generate_text_for_storage($text, $uid, $bitfield, $flags, true, true, true);"
+          f"$db->sql_query('UPDATE {articles} SET article_markdown = 0, ' . $db->sql_build_array('UPDATE', "
+          "['article_body' => $text, 'bbcode_uid' => $uid]) . "
+          f"' WHERE article_id = {art_id}');", check=True)
+    found = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?keywords={title.replace(' ', '+')}&sf=titleonly&cid=0",
+                       timeout=20).text
+    ok(long_word in found and "[b]" not in found and "&lt;r&gt;" not in found and "&lt;B&gt;" not in found,
+       "the search results show a long BBCode article as text")
+
+    # The permission form lists each permission once, and one that is not set starts as "No"
+    form = admin.get(f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp-permissions_module&mode=permissions"
+                     f"&action=settings&category_id[]={cat_id}&group_id[]={registered}&sid={sid}", timeout=20).text
+    radios = [tag for tag in re.findall(r"<input[^>]*>", form) if f'name="setting[{cat_id}][{registered}][' in tag]
+    ids = [re.search(r'\bid="([^"]+)"', tag)[1] for tag in radios]
+    ok(ids and len(ids) == len(set(ids)) and any("[kb_m_change_author]" in i for i in ids),
+       "the permission form lists each permission once")
+    chosen = {re.search(r"\[(kb_\w+)\]", tag)[1]: re.search(r'\bid="[^"]*\]_(\w)"', tag)[1]
+              for tag in radios if "checked" in tag}
+    ok(chosen.get("kb_u_add") == "y" and chosen.get("kb_m_change_author") == "u",
+       "a permission that is not set starts as No, not Never")
 
     # The list of all categories has edit links of its own, with no category in them
     edit = int(b.sql(f"SELECT auth_option_id FROM {options} WHERE auth_option = 'kb_u_edit'")[0][0])
@@ -588,9 +651,31 @@ def knowledgebase_steps(b: Board) -> None:
        "the edit link in the list of all categories opens the edit form")
     if 'id="postform"' not in page:
         return
+    # A saved draft of an edit is the author's own: a moderator neither sees it nor saves over it
+    drafts, secret = table("kb_draft_edits_table"), "private" + secrets.token_hex(4)
+    action, fields = form_fields(page, "postform")
+    post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                                                 "message": f"Unfinished {secret}.", "savedraft": "Save draft"})
+
+    def draft() -> str:
+        rows = b.sql(f"SELECT article_body FROM {drafts} WHERE article_id = ?", (art_id,))
+        return rows[0][0] if rows else ""
+
+    ok(secret in draft() and secret in author.get(page_url, timeout=20).text,
+       "the author saves a draft of an edit and finds it in the edit form again")
+    page = admin.get(page_url, timeout=20).text
+    ok('id="postform"' in page and secret not in page, "a moderator editing the article does not see the author's draft")
+    action, fields = form_fields(page, "postform")
+    body = post_back(admin, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                                                       "message": "The moderator's own text.", "savedraft": "Save draft"})
+    ok(secret in draft() and "The moderator's own text." in html.unescape(body),
+       "a moderator cannot save a draft over it, and keeps the text in the form")
+
+    page = author.get(page_url, timeout=20).text
     action, fields = form_fields(page, "postform")
     post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
                                                  "message": "An edited body.", "submit": "Submit"})
+    ok(not draft(), "submitting the edit removes the author's draft")
     revisions = b.sql(f"SELECT article_body FROM {table('kb_revisions_table')} WHERE article_id = ?", (art_id,))
     home = b.sql(f"SELECT article_category_id FROM {articles} WHERE article_id = ?", (art_id,))
     ok(revisions and "An edited body." in revisions[0][0] and int(home[0][0]) == cat_id,
