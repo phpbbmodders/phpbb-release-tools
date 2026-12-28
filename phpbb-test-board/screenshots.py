@@ -738,7 +738,18 @@ def shots_knowledgebase(board: Board, shoot: Shooter, args: argparse.Namespace) 
     shoot.shot("02-article", f"{kb}/article?k={article}&sid={{sid}}", admin=True)
     shoot.shot("03-manage-your-articles", f"{kb}/my_articles?sid={{sid}}", admin=True)
     shoot.shot("04-add-article", f"{kb}/posting?id={category['install']}&sid={{sid}}", admin=True)
+    # One new article has a team and one has not, so the queue shows both sets of buttons.
+    team = board.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'ADMINISTRATORS'")[0][0]
+    assigned = board.sql(f"SELECT MIN(article_id) FROM {articles} WHERE status = 0")[0][0]
+    if assigned is not None:
+        board.sql(f"UPDATE {articles} SET assigned_team_id = ? WHERE article_id = ?", (team, assigned))
     shoot.shot("05-approval-queue", f"{kb}/queue?sid={{sid}}", admin=True)
+    if assigned is not None:
+        board.sql(f"UPDATE {articles} SET assigned_team_id = 0 WHERE article_id = ?", (assigned,))
+    # The list of all articles, with one live article switched off for this picture.
+    board.sql(f"UPDATE {articles} SET status = 3 WHERE article_id = ?", (article,))
+    shoot.shot("24-queue-all-articles", f"{kb}/queue?filter=all&sid={{sid}}", admin=True, selector=".kb-listing")
+    board.sql(f"UPDATE {articles} SET status = 2 WHERE article_id = ?", (article,))
     waiting = board.sql(f"SELECT MIN(article_id) FROM {articles} WHERE status = 0")[0][0]
     if waiting is not None:
         shoot.shot("19-approve-page", f"{kb}/approve?id={waiting}&sid={{sid}}", admin=True)

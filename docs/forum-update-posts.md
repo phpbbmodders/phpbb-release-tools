@@ -1,5 +1,11 @@
 # BBCode update posts and screenshot galleries
 
+Every build that is published or replaced gets an update post, a small refresh
+of a rolling `-dev` release included. On every board where the extension has a
+development topic, edit the first post and add the update as a new reply. An
+answer to one member's question doesn't replace the update post. Prepare the
+draft and the gallery before the download is replaced.
+
 Prepare the BBCode update draft and its dated screenshot gallery together.
 Canonical post drafts live in `repo-releases/<repository>/`, named
 `<repository>-update-post.bbcode.txt`.
@@ -8,7 +14,8 @@ Canonical post drafts live in `repo-releases/<repository>/`, named
 
 For every update post that includes screenshots, create
 `docs/update/YYYY-MM-DD/` in the extension repository. Use the date of the
-update being prepared, rather than moving images from earlier updates.
+update being prepared, rather than moving images from earlier updates. For a
+second update on the same day, add `-2` to the folder name.
 
 Include only the two or three screenshots needed to show the recent changes.
 Keep full-resolution originals; use clear, descriptive filenames. The main
