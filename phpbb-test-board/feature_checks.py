@@ -560,7 +560,8 @@ def knowledgebase_steps(b: Board) -> None:
               "message": "Second", "submit": "Submit"})
     parent_name = "KB parent " + secrets.token_hex(3)
     b.php(f"$db->sql_query('INSERT INTO {categories} ' . $db->sql_build_array('INSERT', ['category_name' => '{parent_name}', "
-          "'category_details' => '', 'parent_id' => 0, 'left_id' => 90001, 'right_id' => 90004, 'number_articles' => 0]));",
+          "'category_details' => '', 'category_parents' => '', 'parent_id' => 0, "
+          "'left_id' => 90001, 'right_id' => 90004, 'number_articles' => 0]));",
           check=True)
     parent_id = int(b.sql(f"SELECT category_id FROM {categories} WHERE category_name = ?", (parent_name,))[0][0])
     b.sql(f"UPDATE {articles} SET article_date = (SELECT d FROM (SELECT article_date AS d FROM {articles} "
