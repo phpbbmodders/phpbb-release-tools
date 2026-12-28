@@ -2861,7 +2861,10 @@ def check_nationalflags(b: Board) -> None:
     """phpbbmodders/nationalflags: ACP settings (a forged form is refused), adding a flag by upload,
     the ACP flag list, renaming a flag to another flag's name (refused), a member choosing a flag in
     the UCP (a flag that doesn't exist is refused), the index and memberlist lists, the flag pages and
-    preview route, and deleting a flag, which clears it from its members.
+    preview route, and deleting a flag, which clears it from its members. Also flag names with an emoji,
+    too long for the database or like a language entry, a missing image file, page numbers past the
+    end, choosing no flag, a flag next to the user name in a private message, the avatars on a flag's
+    page, the memberlist setting, the find a member popup, and the names of the flags it corrects.
 
     Restores the settings it changes and removes the test flag and member's choice afterwards.
     """
@@ -2877,20 +2880,26 @@ def check_nationalflags(b: Board) -> None:
         rows = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = ?", (name,))
         return str(rows[0][0]) if rows else ""
 
-    names = ("flags_num_display", "flags_display_index", "flags_display_to_guests", "allow_flags")
+    names = ("flags_num_display", "flags_display_index", "flags_display_to_guests", "allow_flags",
+             "flags_memberlist", "flags_avatars", "flag_position", "flags_required", "posts_per_page")
     start = {name: config(name) for name in names}
+    def set_config(name: str, value: str) -> None:
+        b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (value, name))
+        b.purge_cache()
+
     settings_url = f"{b.base}/adm/index.php?i={modules['config']}&sid={sid}"
     manage_url = f"{b.base}/adm/index.php?i={modules['manage']}&sid={sid}"
 
     def save_settings(fields: dict, num: str) -> str:
         return post_back(admin, f"{b.base}/adm", settings_url, "", {
             **fields, "flags_num_display": num, "flags_display_index": "1", "flags_display_to_guests": "1",
-            "allow_flags": "1", "submit": "Submit"})
+            "flags_memberlist": "1", "flags_avatars": "1", "allow_flags": "1", "submit": "Submit"})
 
     member = requests.Session()
     member_name = "flagprobe" + secrets.token_hex(3)
     member_id = b.add_user(member_name, password := secrets.token_urlsafe(12))
     flag_name = "Probe flag " + secrets.token_hex(3)
+    pm_subject = "Flag probe " + secrets.token_hex(3)
     try:
         page = admin.get(settings_url, timeout=20).text
         ok('name="flags_num_display"' in page, "ACP settings page loads")
@@ -2929,6 +2938,46 @@ def check_nationalflags(b: Board) -> None:
         ok(listing.ok and "action=edit" in listing.text and "SQL ERROR" not in listing.text,
            "the ACP flag list loads")
 
+        def rename(name: str) -> str:
+            """Submit the ACP edit form with this flag name and no new image; return the resulting page."""
+            url = f"{manage_url}&flag_id={flag_id}&action=edit"
+            action, fields = form_fields(admin.get(url, timeout=20).text, "acp_add_flag")
+            time.sleep(1.1)
+            return admin.post(f"{b.base}/adm/" + action.lstrip("./"), timeout=20,
+                              data={**fields, "flag_name": name, "flag_image": flag_image, "submit": "Submit"},
+                              files={"flag_upload": ("", b"")}).text  # what a browser sends for an empty file field
+
+        def stored_name() -> str:
+            return str(b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id = ?", (flag_id,))[0][0])
+
+        # MySQL's utf8 can't hold an emoji, and the column holds 255 characters of the escaped name
+        body = rename(flag_name + " \U0001F600")
+        ok("Flag has been edited." in body and stored_name() == flag_name + " &#128512;",
+           "a flag name with an emoji is saved")
+        kept = stored_name()
+        body = rename("&" * 100)
+        ok("The flag name is too long" in body and stored_name() == kept,
+           "a flag name too long for the database is refused")
+        # "Flag users" is also the key of a language entry with plural forms
+        rename("Flag users")
+        pages = [admin.get(f"{b.base}/{url}", timeout=20) for url in
+                 (b.route(f"flags/{flag_id}"), "ucp.php?i=ucp_profile&mode=profile_info")]
+        ok(stored_name() == "Flag users" and all(page.ok and "Flag users" in page.text for page in pages),
+           "a flag named like a language entry works")
+        rename(flag_name)
+        ok(stored_name() == flag_name, "the flag gets its name back")
+        names_now = {str(row[0]) for row in b.sql("SELECT flag_name FROM phpbb_flags")}
+        ok("Namibia" in names_now and "Nambia" not in names_now, "the flag of Namibia has the right name")
+
+        # An image file deleted by hand leaves the flag's name, not a broken image
+        b.sql("UPDATE phpbb_flags SET flag_image = 'missing.png' WHERE flag_id = ?", (flag_id,))
+        b.purge_cache()
+        page = admin.get(f"{b.base}/{b.route(f'flags/{flag_id}')}", timeout=20)
+        ok(page.ok and flag_name in page.text and 'src=""' not in page.text,
+           "a flag without its image file shows its name")
+        b.sql("UPDATE phpbb_flags SET flag_image = ? WHERE flag_id = ?", (flag_image, flag_id))
+        b.purge_cache()
+
         # Renaming the flag to another flag's name is refused, as adding one is
         other = b.sql("SELECT flag_name FROM phpbb_flags WHERE flag_id <> ? ORDER BY flag_id", (flag_id,))
         if other:
@@ -2945,6 +2994,7 @@ def check_nationalflags(b: Board) -> None:
         ucp = f"{b.base}/ucp.php?i=ucp_profile&mode=profile_info&sid={msid}"
         page = member.get(ucp, timeout=20).text
         ok('name="user_flag"' in page and f'value="{flag_id}"' in page, "UCP profile lists the new flag")
+        ok('src=""' not in page, "UCP profile has no empty image before a flag is chosen")
         action, fields = form_fields(page, "ucp")
         post_back(member, b.base, ucp, action, {**fields, "user_flag": "999999", "submit": "Submit"})
         ok(str(b.sql("SELECT user_flag FROM phpbb_users WHERE user_id = ?", (member_id,))[0][0]) == "0",
@@ -2957,17 +3007,64 @@ def check_nationalflags(b: Board) -> None:
         preview = member.get(f"{b.base}/{b.route(f'flag_id/{flag_id}')}", timeout=20)
         ok(preview.ok and html.unescape(preview.json().get("flag_name", "")) == flag_name,
            "the flag preview route returns the flag")
-        b.purge_cache()
+        no_flag = f"{b.base}/{b.route('flag_id/0')}"
+        ok("error" not in member.get(no_flag, timeout=20).json(), "choosing no flag is fine when a flag is optional")
+        set_config("flags_required", "1")
+        ok("error" in member.get(no_flag, timeout=20).json(), "choosing no flag is an error when a flag is required")
+        set_config("flags_required", start["flags_required"])
+
+        # A private message from the member shows the flag on either side of the name
+        compose = f"{b.base}/ucp.php?i=pm&mode=compose"
+        action, fields = form_fields(member.get(compose, timeout=20).text, "postform")
+        post_back(member, b.base, compose, action, {**fields, "address_list[u][2]": "to", "subject": pm_subject,
+                                                    "message": "Flag probe text", "post": "Submit"})
+        sent = b.sql("SELECT msg_id FROM phpbb_privmsgs WHERE message_subject = ?", (pm_subject,))
+        ok(sent, "the member sends a private message")
+        for position, side in (("3", "after"), ("4", "before")):
+            set_config("flag_position", position)
+            admin.get(f"{b.base}/ucp.php?i=pm&folder=inbox", timeout=20)
+            page = admin.get(f"{b.base}/ucp.php?i=pm&mode=view&p={sent[0][0]}", timeout=20).text if sent else ""
+            author = page.partition("</dt>")[0].rpartition("<dt")[2]
+            flag, name = author.find('class="flag_image"'), author.find(">" + member_name)
+            ok(-1 < name < flag if side == "after" else -1 < flag < name,
+               f"a private message shows the flag {side} the user name")
+        set_config("flag_position", start["flag_position"])
 
         guest = requests.Session()
         index = guest.get(f"{b.base}/index.php", timeout=20).text
         ok(flag_name in index, "the index lists the most chosen flags")
         ok(flag_name in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
            "the memberlist lists the most chosen flags")
+        popup = admin.get(f"{b.base}/memberlist.php?mode=searchuser&form=postform&field=username_list", timeout=20).text
+        ok(member_name in popup and 'id="flags"' not in popup, "the find a member popup shows no flags box")
+        b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'flags_display_index'")
+        set_config("flags_memberlist", "0")
+        ok('id="flags"' not in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
+           "the memberlist shows no flags box when its setting is off")
+        b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'flags_display_index'")
+        set_config("flags_memberlist", start["flags_memberlist"])
         listing = guest.get(f"{b.base}/{b.route('flags')}", timeout=20)
         ok(listing.ok and flag_name in listing.text, "the flags page lists the flag")
         users = guest.get(f"{b.base}/{b.route(f'flags/{flag_id}')}", timeout=20)
         ok(users.ok and member_name in users.text, "the flag's page lists the member who chose it")
+        ok('<img class="avatar"' in users.text, "the flag's page shows the member's avatar")
+        for number in ("2", "9" * 20):
+            past = guest.get(f"{b.base}/{b.route(f'flags/{flag_id}/page/{number}')}", timeout=20)
+            title = re.search(r"<title>(.*?)</title>", past.text, re.S)
+            ok(past.ok and member_name in past.text and title and f"Page {number}" not in title[1],
+               f"page {number} of 1 shows the last page")
+        # Two members, one per page
+        chosen = b.sql("SELECT user_flag FROM phpbb_users WHERE user_id = 2")[0][0]
+        b.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = 2", (flag_id,))
+        set_config("posts_per_page", "1")
+        first, second, past = (guest.get(f"{b.base}/{b.route(f'flags/{flag_id}/page/{number}')}", timeout=20).text
+                               for number in ("1", "2", "9"))
+        b.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = 2", (chosen,))
+        set_config("posts_per_page", start["posts_per_page"])
+        titles = [re.search(r"<title>(.*?)</title>", text, re.S) for text in (first, second, past)]
+        ok(all(titles) and ["Page 2" in title[1] for title in titles] == [False, True, True]
+           and [member_name in text for text in (first, second, past)] == [False, True, True],
+           "with two pages, page 2 and any later one show the second page")
         ok(guest.get(f"{b.base}/{b.route('flags/999999')}", timeout=20).status_code == 404,
            "a flag that doesn't exist gives 404")
 
@@ -2987,6 +3084,9 @@ def check_nationalflags(b: Board) -> None:
             ok('id="flags"' not in admin.get(f"{b.base}/memberlist.php", timeout=20).text,
                "with no flags chosen, the memberlist shows no empty flags box")
     finally:
+        for (msg_id,) in b.sql("SELECT msg_id FROM phpbb_privmsgs WHERE message_subject = ?", (pm_subject,)):
+            b.sql("DELETE FROM phpbb_privmsgs_to WHERE msg_id = ?", (msg_id,))
+            b.sql("DELETE FROM phpbb_privmsgs WHERE msg_id = ?", (msg_id,))
         b.sql("DELETE FROM phpbb_flags WHERE flag_name = ?", (flag_name,))
         b.sql("UPDATE phpbb_users SET user_flag = 0 WHERE user_id = ?", (member_id,))
         for name, value in start.items():

@@ -45,6 +45,7 @@ The [Wiki](https://github.com/phpbbmodders/phpbb-release-tools/wiki) contains th
 - [GitHub releases and recovery](https://github.com/phpbbmodders/phpbb-release-tools/wiki/GitHub-releases-and-recovery), including rolling releases and `--force` replacement.
 - [Waiting for PR checks](https://github.com/phpbbmodders/phpbb-release-tools/wiki/Waiting-for-PR-checks).
 - [Test-board setup](https://github.com/phpbbmodders/phpbb-release-tools/wiki/Test-board-setup) and [maintainer checks](https://github.com/phpbbmodders/phpbb-release-tools/wiki/Maintainer-checks).
+- [Release checklist for extensions](docs/release-checklist.md), including opening every page with `page_tour.py`.
 - [Forum update posts and screenshot galleries](docs/forum-update-posts.md).
 
 ## Contributing

@@ -91,6 +91,23 @@ check "page_a11y.py with a page lacking LABEL= exits 2" exits_with 2 "$tools/pag
 check "page_a11y.py with a missing seed-forum board exits 1" \
   exits_with 1 "$tools/page_a11y.py" -s "$tmp/no-board" "Index=index.php"
 
+# page_tour.py: arguments, the output folder and the board are checked before a browser starts
+mkdir -p "$tmp/not-a-tour"
+echo "<p>something else</p>" >"$tmp/not-a-tour/index.html"
+check "page_tour.py --help exits 0" exits_with 0 "$tools/page_tour.py" --help
+check "page_tour.py --help describes --odd-input" output_has "--odd-input" "$tools/page_tour.py" --help
+check "page_tour.py without arguments exits 2" exits_with 2 "$tools/page_tour.py"
+check "page_tour.py with a bad extension name exits 2" \
+  exits_with 2 "$tools/page_tour.py" not-an-extension -s "$tmp" -o "$tmp/tour"
+check "page_tour.py with a page lacking LABEL= exits 2" \
+  exits_with 2 "$tools/page_tour.py" vendor/name index.php -s "$tmp" -o "$tmp/tour"
+check "page_tour.py with a --setting lacking a value exits 2" \
+  exits_with 2 "$tools/page_tour.py" vendor/name -s "$tmp" -o "$tmp/tour" -t name
+check "page_tour.py refuses an output folder it did not make" \
+  output_has "not an earlier tour" "$tools/page_tour.py" vendor/name -s "$tmp" -o "$tmp/not-a-tour"
+check "page_tour.py with a missing seed-forum board exits 1" \
+  exits_with 1 "$tools/page_tour.py" vendor/name -s "$tmp/no-board" -o "$tmp/tour"
+
 # page_orca.py: arguments and the board are checked before Orca or a private session starts
 check "page_orca.py --help exits 0" exits_with 0 "$tools/page_orca.py" --help
 check "page_orca.py --help describes --expect" output_has "--expect" "$tools/page_orca.py" --help
