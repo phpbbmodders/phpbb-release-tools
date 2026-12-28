@@ -564,6 +564,30 @@ def knowledgebase_steps(b: Board) -> None:
         ok(found.status_code == 200 and title in re.sub(r"<[^>]+>", "", found.text),
            f"the search also works for {label}")
 
+    # A long BBCode article: the results show its start as text, not as code
+    long_word = "kblong" + secrets.token_hex(4)
+    b.php("$text = '[b]" + long_word + "[/b] ' . str_repeat('plain words ', 60); $uid = $bitfield = ''; $flags = 0;"
+          "generate_text_for_storage($text, $uid, $bitfield, $flags, true, true, true);"
+          f"$db->sql_query('UPDATE {articles} SET article_markdown = 0, ' . $db->sql_build_array('UPDATE', "
+          "['article_body' => $text, 'bbcode_uid' => $uid]) . "
+          f"' WHERE article_id = {art_id}');", check=True)
+    found = reader.get(f"{b.base}/{b.route('knowledgebase/search')}?keywords={title.replace(' ', '+')}&sf=titleonly&cid=0",
+                       timeout=20).text
+    ok(long_word in found and "[b]" not in found and "&lt;r&gt;" not in found and "&lt;B&gt;" not in found,
+       "the search results show a long BBCode article as text")
+
+    # The permission form lists each permission once, and one that is not set starts as "No"
+    form = admin.get(f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp-permissions_module&mode=permissions"
+                     f"&action=settings&category_id[]={cat_id}&group_id[]={registered}&sid={sid}", timeout=20).text
+    radios = [tag for tag in re.findall(r"<input[^>]*>", form) if f'name="setting[{cat_id}][{registered}][' in tag]
+    ids = [re.search(r'\bid="([^"]+)"', tag)[1] for tag in radios]
+    ok(ids and len(ids) == len(set(ids)) and any("[kb_m_change_author]" in i for i in ids),
+       "the permission form lists each permission once")
+    chosen = {re.search(r"\[(kb_\w+)\]", tag)[1]: re.search(r'\bid="[^"]*\]_(\w)"', tag)[1]
+              for tag in radios if "checked" in tag}
+    ok(chosen.get("kb_u_add") == "y" and chosen.get("kb_m_change_author") == "u",
+       "a permission that is not set starts as No, not Never")
+
     # The list of all categories has edit links of its own, with no category in them
     edit = int(b.sql(f"SELECT auth_option_id FROM {options} WHERE auth_option = 'kb_u_edit'")[0][0])
     b.sql(f"INSERT INTO {groups} (group_id, category_id, auth_option_id, auth_setting) VALUES (?, ?, ?, 1)",
@@ -588,9 +612,31 @@ def knowledgebase_steps(b: Board) -> None:
        "the edit link in the list of all categories opens the edit form")
     if 'id="postform"' not in page:
         return
+    # A saved draft of an edit is the author's own: a moderator neither sees it nor saves over it
+    drafts, secret = table("kb_draft_edits_table"), "private" + secrets.token_hex(4)
+    action, fields = form_fields(page, "postform")
+    post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                                                 "message": f"Unfinished {secret}.", "savedraft": "Save draft"})
+
+    def draft() -> str:
+        rows = b.sql(f"SELECT article_body FROM {drafts} WHERE article_id = ?", (art_id,))
+        return rows[0][0] if rows else ""
+
+    ok(secret in draft() and secret in author.get(page_url, timeout=20).text,
+       "the author saves a draft of an edit and finds it in the edit form again")
+    page = admin.get(page_url, timeout=20).text
+    ok('id="postform"' in page and secret not in page, "a moderator editing the article does not see the author's draft")
+    action, fields = form_fields(page, "postform")
+    body = post_back(admin, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
+                                                       "message": "The moderator's own text.", "savedraft": "Save draft"})
+    ok(secret in draft() and "The moderator's own text." in html.unescape(body),
+       "a moderator cannot save a draft over it, and keeps the text in the form")
+
+    page = author.get(page_url, timeout=20).text
     action, fields = form_fields(page, "postform")
     post_back(author, b.base, page_url, action, {**fields, **required, "subject": title, "descr": "A check",
                                                  "message": "An edited body.", "submit": "Submit"})
+    ok(not draft(), "submitting the edit removes the author's draft")
     revisions = b.sql(f"SELECT article_body FROM {table('kb_revisions_table')} WHERE article_id = ?", (art_id,))
     home = b.sql(f"SELECT article_category_id FROM {articles} WHERE article_id = ?", (art_id,))
     ok(revisions and "An edited body." in revisions[0][0] and int(home[0][0]) == cat_id,
