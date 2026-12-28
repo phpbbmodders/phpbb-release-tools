@@ -13,7 +13,7 @@ Test the ZIP file, not the checkout: build it with `git-extensions.sh --create`,
 - [ ] `php-lint.sh --strict` passes on every PHP version the extension supports.
 - [ ] The phpBB code sniffer and the extension's own tests pass.
 - [ ] `template_a11y.py` finds nothing.
-- [ ] The parts of the coding guidelines the sniffer doesn't cover are right: JavaScript braces on their own line and `camelCase` names, tabs, and a line break at the end of every file, text files included.
+- [ ] The parts of the coding guidelines the sniffer doesn't cover are right: PHP braces on their own line, JavaScript braces on the same line and JavaScript names in `camelCase`, tabs, and a line break at the end of every file, text files included.
 - [ ] Every phpBB function, constant, class, service and event it uses exists in the oldest phpBB version it allows and in each branch it supports. Search phpBB's code for each one. A function that phpBB 4.0 removed only fails when its page is opened.
 
 ## 2. Run it on every database
@@ -33,9 +33,10 @@ phpbb-test-board/page_tour.py vendor/name -s BOARD_ROOT -p PORT -o ~/tour-33 --o
 
 First give the board something to show: fill in the extension's data for several members, and turn on what it works with, such as avatars. An empty page hides most faults.
 
-- [ ] Every page is in the tour. The script finds the extension's modules and simple routes; add routes with parameters, ACP add, edit and delete pages, and later pages of a long list.
+- [ ] Every page is in the tour. The script finds the extension's modules and simple routes, and ends with a list of what it could not check. Go through that list, and add routes with parameters, ACP add, edit and delete pages, and later pages of a long list.
 - [ ] The script reports no problem. Faults listed as phpBB's own were there without the extension.
 - [ ] **Someone has looked at every picture in `index.html`**, desktop and phone. Look for things that overlap or are cut off, missing styling, empty boxes, missing colons, wrong plurals and text that makes no sense. The script can't see these.
+- [ ] The settings the script found are all of the extension's yes/no and list settings.
 - [ ] Settings that change how a page looks were looked at with every choice: `--setting-shots topic --setting-shots profile`.
 
 ## 4. Try to break it
@@ -43,6 +44,7 @@ First give the board something to show: fill in the extension's data for several
 `page_tour.py --odd-input` does part of this. Do the rest by hand, for what the extension has:
 
 - [ ] Each setting on and off, as a guest and as a member. The script reloads the pages, but check that the setting does what its text says: something hidden from guests is hidden on every page, by its direct address too.
+- [ ] What each kind of user is shown: guest, member, moderator and admin. Read the pages as each of them and look for anything that user may not know about, such as the title of an unapproved, deleted or private item, a name, a count or a link. Look in lists, search results, feeds and notifications too. The script can't tell that a page says too much.
 - [ ] A member who has no data yet, and one whose data points to something that was deleted.
 - [ ] A file the extension expects is missing from the server.
 - [ ] Names an admin types: empty, only spaces, a duplicate in other letter case, `0`, accents, HTML, and a word that is also a phpBB language key, such as `Flags` or `Datetime`.
