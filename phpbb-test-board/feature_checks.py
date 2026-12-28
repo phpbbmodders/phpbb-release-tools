@@ -530,7 +530,7 @@ def knowledgebase_steps(b: Board) -> None:
     ok(box and "checked" in box[0] and save_review_setting(False) == "0",
        "the ACP setting for the review is on by default and can be switched off")
     kept = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")[0][0]
-    ok(sorted(json.loads(kept)) == sorted(team_ids), "saving the ACP page keeps the teams")
+    ok(sorted(map(int, json.loads(kept))) == sorted(map(int, team_ids)), "saving the ACP page keeps the teams")
     size = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_max_filesize'")[0][0]
     ok(str(size) == str(size_before) and int(size_before) >= 1024, "saving the ACP page keeps the maximum file size")
     b.sql(f"UPDATE {articles} SET assigned_team_id = 0 WHERE article_id = ?", (art_id,))
