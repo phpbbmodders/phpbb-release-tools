@@ -46,6 +46,7 @@ BOARD_DESCRIPTION = "A phpBB board"
 DESKTOP = {"width": 1280, "height": 900}
 PHONE = {"width": 390, "height": 844}
 TIMEOUT_MS = 30000
+IMPORT_TIMEOUT_MS = 180000  # a whole Knowledge Base import
 
 
 class Shooter:
@@ -674,13 +675,41 @@ KB_QUESTIONS = [
 ]
 
 
+def shots_knowledgebase_import(board: Board, shoot: Shooter) -> None:
+    """The ACP's Import page before, during and after importing the data of Kailey's Knowledge Base.
+
+    Imports the data for real. Some thousands of articles are needed for the page to stop part way.
+    """
+    page = "adm/index.php?i=-phpbbmodders-knowledgebase-acp-import_module&mode=import&sid={sid}"
+
+    def start(p) -> None:
+        # The answer comes after a few seconds of importing
+        p.click("input[name=start]")
+        p.wait_for_selector("#kb_import_progress", timeout=IMPORT_TIMEOUT_MS)
+
+    def finish(p) -> None:
+        """Continue the import that start() left, and wait for the page to reload itself to the end."""
+        if p.locator("input[name=continue]").count():
+            p.click("input[name=continue]")
+        p.wait_for_selector(".successbox", timeout=IMPORT_TIMEOUT_MS)
+
+    shoot.shot("21-acp-import-waiting", page, admin=True, selector="#wrap")
+    shoot.shot("22-acp-import-progress", page, admin=True, selector="#wrap", prepare=start)
+    shoot.shot("23-acp-import-finished", page, admin=True, selector="#wrap", prepare=finish)
+
+
 def shots_knowledgebase(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/knowledgebase: articles, the approval queue, search, the ACP, the recent changes page and the
     index introduction.
 
     Makes its own categories, articles and forum questions, so --seed is only needed for
     more forum content. The ACP pages are taken in full, so a new setting is not cut off.
+    On a board where data of Kailey's Knowledge Base waits to be imported (--seed-board), only the ACP's Import
+    page is taken.
     """
+    if board.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_kinerity_import'") == [("1",)]:
+        shots_knowledgebase_import(board, shoot)
+        return
     data = json.dumps({"categories": KB_CATEGORIES, "articles": KB_ARTICLES, "questions": KB_QUESTIONS})
     out = board.php(KB_SEED_PHP.replace("@DATA@", data), check=True)
     marker = [line for line in out.splitlines() if line.startswith("KB-CATEGORIES:")]
