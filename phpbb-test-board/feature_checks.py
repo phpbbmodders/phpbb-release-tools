@@ -423,7 +423,7 @@ def knowledgebase_steps(b: Board) -> None:
     b.login(author, "kbauthor" + suffix, author_pw)
     b.login(reader, "kbreader" + suffix, reader_pw)
     title, word = "Check article " + secrets.token_hex(3), "kbcheck" + secrets.token_hex(4)
-    page_url = f"{b.base}/{b.route('knowledgebase/posting')}?id={cat_id}"
+    page_url = page_url_new = f"{b.base}/{b.route('knowledgebase/posting')}?id={cat_id}"
     # Required custom fields (seed-forum's fixtures have some) get their first enabled value
     required = {f"field_values[{field_id}][]": str(value_id) for field_id, value_id in b.sql(
         f"SELECT f.field_id, MIN(v.value_id) FROM {fields_table} f JOIN {values_table} v "
@@ -520,6 +520,11 @@ def knowledgebase_steps(b: Board) -> None:
         b.purge_cache()
         return str(b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_require_review'")[0][0])
 
+    acp = f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp"
+    page = admin.get(f"{acp}-logs_module&mode=logs&start=99999999999999999999&sid={sid}", timeout=60)
+    ok(page.status_code == 200 and 'name="mark[]"' in page.text, "a page number past the end of the log shows its last page")
+    page = admin.get(f"{acp}-search_module&mode=index&action=unknown&sid={sid}", timeout=20).text
+    ok("No action specified" in page and "General Error" not in page, "an unknown search index action gives a normal message")
     size_before = b.sql("SELECT config_value FROM phpbb_config WHERE config_name = 'kb_max_filesize'")[0][0]
     box = re.search(r'<input[^>]*name="require_review"[^>]*>', admin.get(settings_url, timeout=20).text)
     ok(box and "checked" in box[0] and save_review_setting(False) == "0",
@@ -547,6 +552,36 @@ def knowledgebase_steps(b: Board) -> None:
         moderate(step)
     ok(state()[1] == 1, "a moderator assigns it to a team, marks it reviewed and approves it")
     ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
+
+    # A waiting article saved in the same second as a published one: only the published one is the "last article"
+    second = "Second article " + secrets.token_hex(3)
+    action, fields = form_fields(author.get(page_url_new, timeout=20).text, "postform")
+    post_back(author, b.base, page_url_new, action, {**fields, **required, "subject": second, "descr": "A check",
+              "message": "Second", "submit": "Submit"})
+    parent_name = "KB parent " + secrets.token_hex(3)
+    b.php(f"$db->sql_query('INSERT INTO {categories} ' . $db->sql_build_array('INSERT', ['category_name' => '{parent_name}', "
+          "'category_details' => '', 'parent_id' => 0, 'left_id' => 90001, 'right_id' => 90004, 'number_articles' => 0]));",
+          check=True)
+    parent_id = int(b.sql(f"SELECT category_id FROM {categories} WHERE category_name = ?", (parent_name,))[0][0])
+    b.sql(f"UPDATE {articles} SET article_date = (SELECT d FROM (SELECT article_date AS d FROM {articles} "
+          f"WHERE article_id = ?) x) WHERE article_title = ?", (art_id, second))
+    b.sql(f"UPDATE {articles} SET approved = 1, status = 2 WHERE article_title = ?", (second,))
+    b.sql(f"UPDATE {articles} SET approved = 0, status = ? WHERE article_id = ?", (waiting[0], art_id))
+    b.sql("UPDATE phpbb_config SET config_value = '1' WHERE config_name = 'kb_hierarchical_index'")
+    b.purge_cache()
+    page = reader.get(f"{b.base}/{b.route('knowledgebase')}", timeout=20).text
+    ok(second in page and title not in page, "the index does not name a waiting article as the last one")
+    b.sql(f"UPDATE {categories} SET parent_id = ? WHERE category_id = ?", (parent_id, cat_id))
+    b.purge_cache()
+    page = reader.get(f"{b.base}/{b.route('knowledgebase/category')}?id={parent_id}", timeout=20).text
+    ok(second in page and title not in page, "nor does the list of subcategories")
+    b.sql(f"UPDATE {categories} SET parent_id = 0 WHERE category_id = ?", (cat_id,))
+    b.sql(f"DELETE FROM {categories} WHERE category_id = ?", (parent_id,))
+    b.sql("UPDATE phpbb_config SET config_value = '0' WHERE config_name = 'kb_hierarchical_index'")
+    b.sql(f"DELETE FROM {articles} WHERE article_title = ?", (second,))
+    b.sql(f"UPDATE {articles} SET approved = 1, status = 2 WHERE article_id = ?", (art_id,))
+    b.purge_cache()
+
     # The text places file 7, which is not there; the article needs a file for its text to be checked for files
     attachments = table("kb_attachments_table")
     b.php(f"$db->sql_query('INSERT INTO {attachments} ' . $db->sql_build_array('INSERT', ['article_id' => {art_id}, "
