@@ -461,10 +461,19 @@ def knowledgebase_steps(b: Board) -> None:
         action, fields = form_fields(admin.get(approve_url, timeout=20).text)
         post_back(admin, b.base, approve_url, action, {**fields, **step})
 
-    def queue_row() -> str:
-        """The article's row of the queue, wherever it is listed."""
-        text = admin.get(f"{b.base}/{b.route('knowledgebase/queue')}", timeout=20).text
+    def queue_row(display: str = "") -> str:
+        """The article's row of the queue, wherever it is listed ("all" also lists active articles)."""
+        text = admin.get(f"{b.base}/{b.route('knowledgebase/queue')}?filter={display}", timeout=20).text
         return next((row for row in re.findall(r"<tr.*?</tr>", text, re.S) if title in row), "")
+
+    def press_in_queue(value: str) -> bool:
+        """Press the article's own button for an action in the queue; False when its row has no such button."""
+        for form in re.findall(r"<form.*?</form>", queue_row("all"), re.S):
+            if re.search(r'<button[^>]*name="action"[^>]*value="%s"' % value, form):
+                action, fields = form_fields(form)
+                post_back(admin, b.base, approve_url, action, {**fields, "action": value})
+                return True
+        return False
 
     approve_button = 'value="approve"'
     teams = b.sql("SELECT config_value FROM phpbb_config_text WHERE config_name = 'kb_team_groups'")
@@ -490,6 +499,9 @@ def knowledgebase_steps(b: Board) -> None:
     page = admin.get(approve_url, timeout=20).text
     ok("Mark this article reviewed" in page and "Mark this article reviewed" in queue_row()
        and approve_button not in page, "an assigned article says to mark it reviewed next")
+    row = queue_row()
+    ok('value="review"' in row and ">Disapprove</a>" in row and '<select name="action"' not in row,
+       "the queue offers Mark reviewed and Disapprove as buttons, not a menu with one choice")
 
     # The ACP setting: without the review step, the same article can be approved as it is
     settings_url = f"{b.base}/adm/index.php?i=-phpbbmodders-knowledgebase-acp-config_module&mode=settings&sid={sid}"
@@ -547,10 +559,12 @@ def knowledgebase_steps(b: Board) -> None:
     b.sql(f"UPDATE {articles} SET status = ?, approved = 0 WHERE article_id = ?", (waiting[0], art_id))
     set_teams(team_ids)
     ok(save_review_setting(True) == "1", "the ACP setting can be switched on again")
-    for step in ({"action": "assign", "team_id": str(team_ids[0])}, {"action": "review"},
-                 {"action": "approve", "skip_message": "1"}):
-        moderate(step)
+    moderate({"action": "assign", "team_id": str(team_ids[0])})
+    ok(press_in_queue("review") and state()[0] == 1, "the queue's Mark reviewed button marks it reviewed")
+    moderate({"action": "approve", "skip_message": "1"})
     ok(state()[1] == 1, "a moderator assigns it to a team, marks it reviewed and approves it")
+    ok(press_in_queue("deactivate") and state()[0] == 3 and press_in_queue("reactivate") and state()[0] == 2,
+       "the queue's Deactivate and Reactivate buttons hide the article and bring it back")
     ok(title in reader.get(article_url, timeout=20).text, "members can read it once approved")
 
     # A waiting article saved in the same second as a published one: only the published one is the "last article"
