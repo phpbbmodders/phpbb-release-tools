@@ -76,14 +76,15 @@ class Shooter:
 
     def shot(self, name: str, url: str, admin: bool = False, phone: bool = False,
              selector: str = "", prepare: Callable = None, full_page: bool = False,
-             session: requests.Session = None) -> None:
+             session: requests.Session = None, until: str = "") -> None:
         """Save one screenshot as OUT_DIR/NAME.png.
 
         url is relative to the board root. With admin=True the admin's session
         is used and {sid} in url is replaced by its session id. session, a
         requests session logged in with Board.login(), shows the page as that
         member instead. selector crops
-        the image to that element; prepare(page) runs before the capture, for
+        the image to that element, or with until to the area from that element
+        to the until element; prepare(page) runs before the capture, for
         example to open a tab or wait for results loaded by JavaScript.
         full_page captures the whole page instead of the visible window.
         """
@@ -112,7 +113,15 @@ class Shooter:
                 raise RuntimeError(f"HTTP {response.status if response else 'no response'}")
             if prepare:
                 prepare(page)
-            if selector:
+            if selector and until:
+                boxes = [page.locator(s).first.bounding_box() for s in (selector, until)]
+                if None in boxes:
+                    raise RuntimeError(f"{selector} or {until} is not visible")
+                left, top = min(b["x"] for b in boxes), min(b["y"] for b in boxes)
+                page.screenshot(path=str(target), full_page=True, clip={
+                    "x": left, "y": top, "width": max(b["x"] + b["width"] for b in boxes) - left,
+                    "height": max(b["y"] + b["height"] for b in boxes) - top})
+            elif selector:
                 page.locator(selector).first.screenshot(path=str(target))
             else:
                 page.screenshot(path=str(target), full_page=full_page)
@@ -2125,22 +2134,29 @@ def shots_titaniatopictransfer(board: Board, shoot: Shooter, args: argparse.Name
 
 # Seeded members get these flags (by image file), the busiest topic's posters first, so the index
 # summary and the flag pages have several flags with more than one member.
-NATIONALFLAGS_EXAMPLE_FLAGS = ["us.png", "ca.png", "gb.png", "us.png", "de.png", "fr.png", "ca.png", "us.png"]
+# Flags for the board's members, busiest topic's posters first, then for the made-up members below
+NATIONALFLAGS_EXAMPLE_FLAGS = ["us.png", "ca.png", "gb.png", "us.png", "de.png", "fr.png"]
+NATIONALFLAGS_EXAMPLE_MEMBERS = {
+    "Amelia": "us.png", "Benoit": "fr.png", "Carlos": "mx.png", "Daan": "nl.png", "Elena": "it.png",
+    "Farid": "ma.png", "Greta": "de.png", "Hiroshi": "jp.png", "Ingrid": "se.png", "Joao": "br.png",
+    "Kiri": "nz.png", "Liam": "ie.png", "Mateusz": "pl.png", "Noor": "in.png", "Oliver": "au.png",
+    "Pilar": "es.png", "Quinn": "us.png", "Rosa": "br.png", "Sven": "se.png", "Tane": "nz.png",
+    "Umar": "ke.png", "Vera": "us.png", "Wei": "sg.png", "Yusuf": "tr.png"}
+NATIONALFLAGS_PASSWORD = "Example-Pass-1"  # made-up member on a disposable board
 
 
 def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """phpbbmodders/nationalflags (formerly rmcgirr83/nationalflags): the flags summary on the index,
-    the list of flags, the members of one flag, a flag on a post, the flag choice in the UCP, and the
-    ACP settings and flag list.
+    """phpbbmodders/nationalflags (formerly rmcgirr83/nationalflags): every place a flag is shown or
+    chosen on the board, and the ACP pages.
 
     Needs a board with members and posts: run with --seed and seed-forum's
-    bin/seed-standard-fixtures.php. Flags are turned on (allow_flags is off
-    after installing) and every member, the admin included, gets a flag from
-    NATIONALFLAGS_EXAMPLE_FLAGS.
+    bin/seed-standard-fixtures.php. Every member gets a flag from
+    NATIONALFLAGS_EXAMPLE_FLAGS, and NATIONALFLAGS_EXAMPLE_MEMBERS are added so
+    the flag lists are filled. One more member has no flag and sees the reminder
+    to choose one. A private message to the admin is added too.
     """
-    set_config(board, {"allow_flags": "1"})
     flags = {image: flag_id for flag_id, image in board.sql("SELECT flag_id, flag_image FROM phpbb_flags")}
-    _, topic = busiest_forum_and_topic(board)
+    forum, topic = busiest_forum_and_topic(board)
     users = [row[0] for row in board.sql(
         "SELECT u.user_id FROM phpbb_users u LEFT JOIN phpbb_posts p ON p.poster_id = u.user_id AND p.topic_id = ? "
         "WHERE u.user_type IN (0, 3) GROUP BY u.user_id ORDER BY MIN(p.post_time) IS NULL, MIN(p.post_time), "
@@ -2148,22 +2164,61 @@ def shots_nationalflags(board: Board, shoot: Shooter, args: argparse.Namespace) 
     for n, user_id in enumerate(users):
         image = NATIONALFLAGS_EXAMPLE_FLAGS[n % len(NATIONALFLAGS_EXAMPLE_FLAGS)]
         board.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = ?", (flags[image], user_id))
+    for name, image in NATIONALFLAGS_EXAMPLE_MEMBERS.items():
+        board.sql("UPDATE phpbb_users SET user_flag = ? WHERE user_id = ?",
+                  (flags[image], board.add_user(name, NATIONALFLAGS_PASSWORD)))
+    board.add_user("Zoe", NATIONALFLAGS_PASSWORD)
+    admin = board.sql("SELECT user_id FROM phpbb_users WHERE username = ?", (board.admin_user,))[0][0]
+    sender = next(user_id for user_id in users if user_id != admin)
+    message = int(board.php(
+        "require 'includes/functions_privmsgs.php';"
+        f"$row = $db->sql_fetchrow($db->sql_query('SELECT * FROM ' . USERS_TABLE . ' WHERE user_id = {int(sender)}'));"
+        "$text = 'Hello! I just chose my flag in the User Control Panel. It shows next to my name now.';"
+        "$uid = $bitfield = ''; $options = 0; generate_text_for_storage($text, $uid, $bitfield, $options);"
+        f"$data = ['address_list' => ['u' => [{int(admin)} => 'to']], 'from_user_id' => (int) $row['user_id'],"
+        "'from_username' => $row['username'], 'from_user_ip' => '127.0.0.1', 'icon_id' => 0, 'enable_sig' => false,"
+        "'enable_bbcode' => true, 'enable_smilies' => true, 'enable_urls' => true, 'bbcode_bitfield' => $bitfield,"
+        "'bbcode_uid' => $uid, 'message' => $text];"
+        "echo submit_pm('post', 'My new flag', $data, false);", check=True).strip().splitlines()[-1])
     board.purge_cache()
-    post = board.sql("SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 1",
-                     (topic,))[0][0]
+    posts = [row[0] for row in board.sql(
+        "SELECT post_id FROM phpbb_posts WHERE topic_id = ? ORDER BY post_time, post_id LIMIT 2", (topic,))]
     # The ACP module from its stored class name, so the shots work under the old and the new vendor name
     module = board.sql("SELECT module_basename FROM phpbb_modules WHERE module_basename LIKE '%nationalflags_module' "
                        "AND module_mode = 'config'")[0][0]
     acp = "adm/index.php?i=" + module.replace("\\", "-") + "&mode={mode}&sid={sid}"
 
-    shoot.shot("nationalflags-index", "index.php", selector="#flags")
+    def agree_to_terms(p) -> None:
+        p.click("input[name=agreed]")
+        p.locator("select[name=user_flag]").wait_for(state="visible")
+
+    # The last category with the flags below it; the second one has several forums with posts
+    shoot.shot("nationalflags-index", "index.php", selector="#page-body .forabg:not(#flags) >> nth=-1", until="#flags")
+    shoot.shot("nationalflags-index-phone", "index.php", phone=True, selector="#flags")
+    shoot.shot("nationalflags-index-last-post", "index.php", selector="#page-body .forabg:not(#flags) >> nth=1")
+    shoot.shot("nationalflags-viewforum", f"viewforum.php?f={forum}", selector=".forumbg:not(.announcement)")
     shoot.shot("nationalflags-flags-list", "app.php/flags", selector="#page-body")
     shoot.shot("nationalflags-flag-users", "app.php/flags/US", selector="#page-body")
-    shoot.shot("nationalflags-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{post}")
+    shoot.shot("nationalflags-viewtopic", f"viewtopic.php?t={topic}", selector=f"#p{posts[0]}", until=f"#p{posts[-1]}")
+    shoot.shot("nationalflags-search", "search.php?keywords=the&sr=posts", selector=".search.post")
+    shoot.shot("nationalflags-registration", "ucp.php?mode=register", selector="form#register", prepare=agree_to_terms)
+    member = requests.Session()
+    board.login(member, "Zoe", NATIONALFLAGS_PASSWORD)
+    shoot.shot("nationalflags-message", "index.php", session=member, selector="#nav-breadcrumbs",
+               until="#information_flags")
+    shoot.shot("nationalflags-profile", f"memberlist.php?mode=viewprofile&u={sender}&sid={{sid}}", admin=True,
+               selector="form#viewprofile")
+    shoot.shot("nationalflags-memberlist", "memberlist.php?sid={sid}", admin=True, selector="#page-body")
     shoot.shot("nationalflags-ucp-profile", "ucp.php?i=ucp_profile&mode=profile_info&sid={sid}", admin=True,
-               selector="form#ucp")
+               selector="#page-body")
+    shoot.shot("nationalflags-pm", f"ucp.php?i=pm&mode=view&f=0&p={message}&sid={{sid}}", admin=True,
+               selector="#page-body")
     shoot.shot("nationalflags-acp-settings", acp.replace("{mode}", "config"), admin=True, full_page=True)
-    shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True)
+    shoot.shot("nationalflags-acp-flags", acp.replace("{mode}", "manage"), admin=True, full_page=True)
+    shoot.shot("nationalflags-acp-add-flag", acp.replace("{mode}", "manage") + "&action=add", admin=True,
+               full_page=True)
+    shoot.shot("nationalflags-acp-edit-flag", acp.replace("{mode}", "manage")
+               + f"&action=edit&flag_id={flags['us.png']}", admin=True, full_page=True)
 
 
 def shots_useridviewtopic(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
