@@ -4396,6 +4396,160 @@ def check_ageverification(b: Board) -> None:
     b.purge_cache()
 
 
+def check_viewcountexempt(b: Board) -> None:
+    """phpbbmodders/viewcountexempt: whose topic views, shown images and file downloads are counted, for a guest,
+    a member, the topic's author and an admin: with everything off, with each setting on, and with the user
+    permission. Also a topic started by a guest, the ACP settings page (a forged form is refused) and the log entry.
+
+    Posts its own topic with an image and a ZIP file through the posting form, so the files are stored the way
+    each phpBB branch does it. Leaves the topic and two members on the board; restores the settings.
+    """
+    modules = dict(b.sql("SELECT module_mode, module_id FROM phpbb_modules "
+                         "WHERE module_basename LIKE '%viewcountexempt%' AND module_mode <> ''"))
+    ok("settings" in modules, "ACP settings module is installed")
+    if "settings" not in modules:
+        return
+
+    names = ("viewcountexempt_authors", "viewcountexempt_admins")
+
+    def config() -> tuple:
+        rows = dict(b.sql("SELECT config_name, config_value FROM phpbb_config WHERE config_name IN (?, ?)", names))
+        return tuple(str(rows.get(name)) for name in names)
+
+    def set_config(authors: int, admins: int) -> None:
+        for name, value in zip(names, (authors, admins)):
+            b.sql("UPDATE phpbb_config SET config_value = ? WHERE config_name = ?", (str(value), name))
+        b.purge_cache()
+
+    ok(config() == ("0", "0"), "both settings are off after installing")
+    option = int(b.sql("SELECT auth_option_id FROM phpbb_acl_options WHERE auth_option = 'u_viewcountexempt'")[0][0])
+    given = sum(int(b.sql(f"SELECT COUNT(*) AS total FROM {table} WHERE auth_option_id = ?", (option,))[0][0])
+                for table in ("phpbb_acl_users", "phpbb_acl_groups", "phpbb_acl_roles_data"))
+    ok(given == 0, "no user, group or role has the permission after installing")
+
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    admin_id = int(b.sql("SELECT user_id FROM phpbb_users WHERE username = ?", (b.admin_user,))[0][0])
+    sessions = {"guest": requests.Session(), "admin": admin}
+    ids = {"admin": admin_id}
+    for role in ("member", "author"):
+        password, name = secrets.token_urlsafe(12), f"vce{role}{secrets.token_hex(3)}"
+        ids[role] = b.add_user(name, password)
+        sessions[role] = requests.Session()
+        b.login(sessions[role], name, password)
+
+    # A topic with an image, shown in the post, and a ZIP file, offered for download
+    forum = int(b.sql("SELECT forum_id FROM phpbb_topics WHERE topic_id = "
+                      "(SELECT topic_id FROM phpbb_posts WHERE post_id = 1)")[0][0])
+    post_url = f"{b.base}/posting.php?mode=post&f={forum}"
+    title = f"View count probe {secrets.token_hex(3)}"
+    image = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                          "0000000d49444154789c6360f8cfc0f01f0005000201ff4e1d6a0000000049454e44ae426082")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("probe.txt", "probe")
+    zipped = archive.getvalue()  # phpBB allows .zip by default, but not .txt
+    page = admin.get(post_url).text
+    for filename, content, mime in (("probe.png", image, "image/png"), ("probe.zip", zipped, "application/zip")):
+        fields = {k: html.unescape(v) for k, v in re.findall(
+            r'<input[^>]*type="hidden"[^>]*name="((?:attachment_data|form_token|creation_time|topic_cur_post_id|'
+            r'lastclick)[^"]*)"[^>]*value="([^"]*)"', page)}
+        time.sleep(1.1)
+        page = admin.post(post_url, data={**fields, "subject": title, "message": "Probe post", "attach_sig": "",
+                                          "add_file": "Add the file"},
+                          files={"fileupload": (filename, content, mime)}).text
+    fields = {k: html.unescape(v) for k, v in re.findall(
+        r'<input[^>]*type="hidden"[^>]*name="((?:attachment_data|form_token|creation_time|topic_cur_post_id|'
+        r'lastclick)[^"]*)"[^>]*value="([^"]*)"', page)}
+    time.sleep(1.1)
+    admin.post(post_url, data={**fields, "subject": title, "message": "Probe post", "post": "Submit"})
+    row = b.sql("SELECT topic_id FROM phpbb_topics WHERE topic_title = ?", (title,))
+    ok(row, "a topic can be posted")
+    if not row:
+        return
+    topic = int(row[0][0])
+    files = {str(name): int(attach) for attach, name in
+             b.sql("SELECT attach_id, real_filename FROM phpbb_attachments WHERE topic_id = ?", (topic,))}
+    ok(set(files) == {"probe.png", "probe.zip"}, "with an image and a ZIP file attached")
+    if set(files) != {"probe.png", "probe.zip"}:
+        return
+    b.sql("UPDATE phpbb_topics SET topic_poster = ? WHERE topic_id = ?", (ids["author"], topic))
+    topic_url = f"{b.base}/viewtopic.php?t={topic}"
+
+    def counts() -> tuple:
+        views = int(b.sql("SELECT topic_views FROM phpbb_topics WHERE topic_id = ?", (topic,))[0][0])
+        seen = dict(b.sql("SELECT attach_id, download_count FROM phpbb_attachments WHERE topic_id = ?", (topic,)))
+        seen = {int(k): int(v) for k, v in seen.items()}
+        return views, seen[files["probe.png"]], seen[files["probe.zip"]]
+
+    def visit(role: str) -> tuple:
+        """View the topic, then download the ZIP file; return how much (views, image, file) went up."""
+        before = counts()
+        page = sessions[role].get(topic_url, timeout=30)
+        links = [html.unescape(u) for u in re.findall(r'href="([^"]*download/[^"]*)"', page.text)]
+        link = next((u for u in links if f"id={files['probe.zip']}" in u or "probe.zip" in u), "")
+        got = sessions[role].get(requests.compat.urljoin(topic_url, link), timeout=30) if link else None
+        if page.status_code != 200 or got is None or got.status_code != 200 or got.content != zipped:
+            ok(False, f"the {role} can open the topic and download the file unchanged")
+        after = counts()
+        return tuple(new - old for new, old in zip(after, before))
+
+    def expect(exempt: set, label: str) -> None:
+        for role in ("guest", "member", "author", "admin"):
+            moved = visit(role)
+            want = (0, 0, 0) if role in exempt else (1, 1, 1)
+            ok(moved == want, f"{label}: the {role}'s view, image and download "
+                              + ("don't count" if role in exempt else "count")
+                              + ("" if moved == want else f" (went up by {moved})"))
+
+    def permission(user_id: int, setting: int) -> None:
+        b.sql("DELETE FROM phpbb_acl_users WHERE user_id = ? AND auth_option_id = ?", (user_id, option))
+        if setting:
+            b.sql("INSERT INTO phpbb_acl_users (user_id, forum_id, auth_option_id, auth_role_id, auth_setting) "
+                  "VALUES (?, 0, ?, 0, ?)", (user_id, option, setting))
+        b.sql("UPDATE phpbb_users SET user_permissions = '' WHERE user_id = ?", (user_id,))
+
+    settings_url = f"{b.base}/adm/index.php?i={modules['settings']}&sid={sid}"
+
+    def save(fields: dict, authors: str, admins: str) -> str:
+        return post_back(admin, f"{b.base}/adm", settings_url, "", {
+            **fields, "viewcountexempt_authors": authors, "viewcountexempt_admins": admins, "submit": "Submit"})
+
+    try:
+        expect(set(), "all off")
+
+        page = admin.get(settings_url, timeout=20).text
+        ok('name="viewcountexempt_authors"' in page and "{{" not in page, "ACP settings page loads")
+        save({}, "1", "1")
+        ok(config() == ("0", "0"), "a settings form without its token is refused")
+        _, fields = form_fields(page, "acp_viewcountexempt")
+        body = save(fields, "1", "0")
+        ok("View Count Exempt settings saved." in body and config() == ("1", "0"), "ACP saves the authors setting")
+        logged = b.sql("SELECT COUNT(*) AS total FROM phpbb_log WHERE log_operation = 'LOG_VIEWCOUNTEXEMPT_SETTINGS'")
+        ok(int(logged[0][0]) >= 1, "the change is in the admin log")
+        expect({"author"}, "authors setting on")
+
+        b.sql("UPDATE phpbb_topics SET topic_poster = 1 WHERE topic_id = ?", (topic,))
+        ok(visit("guest") == (1, 1, 1), "authors setting on: guests count in a topic a guest started")
+        b.sql("UPDATE phpbb_topics SET topic_poster = ? WHERE topic_id = ?", (ids["author"], topic))
+
+        _, fields = form_fields(admin.get(settings_url, timeout=20).text, "acp_viewcountexempt")
+        save(fields, "0", "1")
+        ok(config() == ("0", "1"), "ACP saves the admins setting")
+        expect({"admin"}, "admins setting on")
+        set_config(1, 1)
+        expect({"author", "admin"}, "both settings on")
+
+        set_config(0, 0)
+        permission(ids["member"], 1)
+        expect({"member"}, "permission given to the member")
+        permission(ids["member"], 0)
+        ok(visit("member") == (1, 1, 1), "the member counts again once the permission is taken away")
+    finally:
+        permission(ids["member"], 0)
+        set_config(0, 0)
+
+
 def check_whois(b: Board) -> None:
     """phpbbmodders/whois: the Who is online Whois link opens the extension's lookup, in the in-page overlay
     or as a popup; admins get the registry IANA points to, a summary and the Tor row, members get 403, an
@@ -4530,6 +4684,7 @@ CHECKS = {
     "phpbbmodders/adduser": check_adduser,
     "phpbbmodders/stopforumspam": check_stopforumspam,
     "phpbbmodders/sfscompanion": check_sfscompanion,
+    "phpbbmodders/viewcountexempt": check_viewcountexempt,
     "phpbbmodders/whois": check_whois,
 }
 
