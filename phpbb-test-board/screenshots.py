@@ -1662,6 +1662,28 @@ def shots_quickmodtop(board: Board, shoot: Shooter, args: argparse.Namespace) ->
     shoot.shot("quickmodtop-phone", url, admin=True, phone=True, selector="#page-body", prepare=open_quickmod)
 
 
+def shots_viewcountexempt(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/viewcountexempt: the ACP settings and the user permission.
+
+    Both settings are off after an install; they are turned on here so the
+    settings page shows them in use. The permission is shown in the Registered
+    users group's Misc tab, where it starts as No.
+    """
+    set_config(board, {"viewcountexempt_authors": "1", "viewcountexempt_admins": "1"})
+    shoot.shot("viewcountexempt-acp-settings",
+               "adm/index.php?i=-phpbbmodders-viewcountexempt-acp-main_module&mode=settings&sid={sid}", admin=True,
+               selector="#main")
+    group = board.sql("SELECT group_id FROM phpbb_groups WHERE group_name = 'REGISTERED'")[0][0]
+
+    def open_misc(p) -> None:
+        p.click("text=Advanced Permissions")
+        p.locator("a:visible", has_text="Misc").first.click()
+        p.locator("text=Views do not count in topic and attachment counts").first.wait_for(state="visible")
+    shoot.shot("viewcountexempt-permission",
+               f"adm/index.php?i=acp_permissions&mode=setting_group_global&group_id[0]={group}&type=u_&sid={{sid}}",
+               admin=True, selector="#main", prepare=open_misc)
+
+
 # Seeded posts come from 127.0.0.1, which the extension hides; this public DNS
 # server's address is shown instead.
 POSTERIP_EXAMPLE_IP = "8.8.8.8"
@@ -2476,6 +2498,7 @@ SHOTS = {
     "phpbbmodders/printallposts": shots_printallposts,
     "phpbbmodders/lastpostmobile": shots_lastpostmobile,
     "phpbbmodders/quickmodtop": shots_quickmodtop,
+    "phpbbmodders/viewcountexempt": shots_viewcountexempt,
     "phpbbmodders/restorejumpbox": shots_restorejumpbox,
     "phpbbmodders/sfscompanion": shots_sfscompanion,
     "phpbbmodders/stopforumspam": shots_stopforumspam,
