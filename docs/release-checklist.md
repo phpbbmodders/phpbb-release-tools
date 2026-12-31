@@ -14,6 +14,16 @@ Test the ZIP file, not the checkout: build it with `git-extensions.sh --create`,
 - [ ] The phpBB code sniffer and the extension's own tests pass.
 - [ ] `template_a11y.py` finds nothing.
 - [ ] The parts of the coding guidelines the sniffer doesn't cover are right: PHP braces on their own line, JavaScript braces on the same line and JavaScript names in `camelCase`, tabs, and a line break at the end of every file, text files included.
+- [ ] Templates are written in Twig, the way phpBB 3.2 and later expect it. EPV and the sniffer don't check this, so run the three searches below. They should find nothing:
+  - No old phpBB syntax in any template, included files too: no `<!-- IF -->`, `<!-- BEGIN -->` or `<!-- DEFINE -->`, and no `{L_NAME}`, `{VARIABLE}` or `{block.NAME}`. Code copied from prosilver often still has it.
+  - No `loops.` in front of a block name. Write `{% if quickmod|length %}`, not `{% if loops.quickmod|length %}`.
+  - Text and its colon are joined in one tag: `{{ lang('LAST_POST') ~ lang('COLON') }}`, not `{{ lang('LAST_POST') }}{{ lang('COLON') }}`. This one is a matter of style and doesn't block a release.
+
+  ```bash
+  grep -rnsE '<!-- [A-Z]+|(^|[^{])\{\$?[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*\}([^}]|$)' --include='*.html' styles adm
+  grep -rnsE '\bloops\.' --include='*.html' --include='*.twig' styles adm
+  grep -rnsE "\}\}\{\{ *lang\('COLON'\)" --include='*.html' --include='*.twig' styles adm
+  ```
 - [ ] Every phpBB function, constant, class, service and event it uses exists in the oldest phpBB version it allows and in each branch it supports. Search phpBB's code for each one. A function that phpBB 4.0 removed only fails when its page is opened.
 
 ## 2. Run it on every database
