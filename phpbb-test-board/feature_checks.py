@@ -963,7 +963,7 @@ def check_quickmodtop(b: Board) -> None:
 
 
 def check_lastpostmobile(b: Board) -> None:
-    """Each forum row with a last post gets a matching phone-width last post line, and its stylesheet loads."""
+    """Each forum row with a last post gets a matching small-screen last post line, and its stylesheet loads."""
     for label, login in (("guest", False), ("administrator", True)):
         s = requests.Session()
         if login:
@@ -974,13 +974,13 @@ def check_lastpostmobile(b: Board) -> None:
         if css:
             href = css.group(1).replace("&amp;", "&")
             sheet = s.get(href if href.startswith("http") else f"{b.base}/{href.lstrip('./')}")
-            ok(sheet.status_code == 200 and "max-width: 550px" in sheet.text,
-               f"{label}: the stylesheet loads, with prosilver's 550px breakpoint")
+            ok(sheet.status_code == 200 and ".lastpostmobile" in sheet.text, f"{label}: the stylesheet loads")
         rows = re.findall(r'(?s)<li class="row">(.*?)</li>', body)
         with_post = 0
         for row in rows:
             dd = re.search(r'(?s)<dd class="lastpost">(.*?)</dd>', row)
-            line = re.search(r'(?s)<dl class="row-item lastpostmobile">(.*?)</dl>', row)
+            # phpBB's responsive-show follows the width where prosilver hides the column (700px, 750px on 4.0)
+            line = re.search(r'(?s)<dl class="row-item lastpostmobile responsive-show">(.*?)</dl>', row)
             stamp = re.search(r'<time datetime="([^"]+)"', dd.group(1)) if dd else None
             if not stamp:
                 ok(not line, f"{label}: a forum without a last post gets no last post line")
