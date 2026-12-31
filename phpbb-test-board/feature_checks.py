@@ -962,6 +962,86 @@ def check_quickmodtop(b: Board) -> None:
         ok(body.count('id="quickmod-top"') <= 1, f"{label}: the top dropdown appears at most once")
 
 
+def check_addbottop(b: Board) -> None:
+    """The Manage bots list gets a working second Add bot button on top; the add form and other ACP pages don't."""
+    # Only the browser runs the script that adds the button
+    from playwright.sync_api import sync_playwright
+
+    admin = requests.Session()
+    sid = b.login(admin, acp=True)
+    bots_url = f"{b.base}/adm/index.php?i=acp_bots&mode=bots&sid={sid}"
+    ok("addbottop.js" in admin.get(bots_url, timeout=20).text, "the bot list loads the script")
+    ok("addbottop.js" not in admin.get(f"{bots_url}&action=add", timeout=20).text, "the add form doesn't load it")
+    ok("addbottop.js" not in admin.get(f"{b.base}/adm/index.php?i=acp_ranks&mode=ranks&sid={sid}", timeout=20).text,
+       "another ACP page with an add button doesn't load it")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            options = {"user_agent": admin.headers["User-Agent"]}  # phpBB ties the session to the browser string
+            cookies = [{"name": c.name, "value": c.value, "url": b.base} for c in admin.cookies]
+            context = browser.new_context(**options)
+            context.add_cookies(cookies)
+            page = context.new_page()
+            errors: list = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(bots_url)
+            buttons = page.locator('#acp_bots input[name="add"]')
+            ok(buttons.count() == 2, "the bot list has two Add bot buttons")
+            top, bottom, table = (page.locator(s).first.bounding_box() for s in (
+                '#addbottop input[name="add"]', '#acp_bots > fieldset:not(#addbottop) input[name="add"]',
+                "#acp_bots table"))
+            ok(top["y"] + top["height"] <= table["y"] and bottom["y"] >= table["y"] + table["height"],
+               "one is above the list and one below it")
+            ok(buttons.nth(0).input_value() == buttons.nth(1).input_value(), "both have the same text")
+            for label, index in (("top", 0), ("bottom", 1)):
+                page.goto(bots_url)
+                buttons.nth(index).click()
+                page.wait_for_selector("#bot_name")
+                ok(page.locator("#addbottop").count() == 0, f"the {label} button opens the add form, which has no extra button")
+
+            page.goto(f"{bots_url}&start=25")
+            ok(page.locator(".top-pagination .active").inner_text().strip() == "2" and page.locator("#addbottop").count() == 1,
+               "page 2 of the list has the top button too")
+
+            # Add a bot from the top button, all the way to the saved row
+            name = "Addbottop probe " + secrets.token_hex(4)
+            page.goto(bots_url)
+            buttons.nth(0).click()
+            page.fill("#bot_name", name)
+            page.fill("#bot_agent", name)
+            page.wait_for_timeout(1500)  # phpBB rejects forms sent faster than this
+            page.click("#submit")
+            page.wait_for_load_state()
+            ok(b.sql("SELECT bot_id FROM phpbb_bots WHERE bot_name = ?", (name,)), "a bot added from the top button is saved")
+
+            # The form's other action still works with the extra button in it
+            page.goto(bots_url)
+            bot_id = b.sql("SELECT bot_id FROM phpbb_bots WHERE bot_name = ?", (name,))[0][0]
+            page.check(f'input[name="mark[]"][value="{bot_id}"]')
+            page.select_option('#acp_bots select[name="action"]', "deactivate")
+            page.wait_for_timeout(1500)
+            page.click('#acp_bots input[name="submit"]')
+            page.wait_for_load_state()
+            active = b.sql("SELECT bot_active FROM phpbb_bots WHERE bot_id = ?", (bot_id,))[0][0]
+            ok(int(active) == 0, "deactivating a marked bot still works")
+            ok(not errors, f"no script errors ({errors})")
+
+            # Without JavaScript the page is phpBB's own
+            plain = browser.new_context(java_script_enabled=False, **options)
+            plain.add_cookies(cookies)
+            page = plain.new_page()
+            page.goto(bots_url)
+            ok(page.locator('#acp_bots input[name="add"]').count() == 1, "without JavaScript the bottom button is still there")
+
+            user_id = b.sql("SELECT user_id FROM phpbb_bots WHERE bot_id = ?", (bot_id,))[0][0]
+            b.sql("DELETE FROM phpbb_bots WHERE bot_id = ?", (bot_id,))
+            for table in ("phpbb_user_group", "phpbb_users"):
+                b.sql(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+        finally:
+            browser.close()
+
+
 def check_lastpostmobile(b: Board) -> None:
     """Each forum row with a last post gets a matching small-screen last post line, and its stylesheet loads."""
     for label, login in (("guest", False), ("administrator", True)):
@@ -4676,6 +4756,7 @@ CHECKS = {
     "phpbbmodders/posteripinviewtopic": check_posteripinviewtopic,
     "phpbbmodders/printallposts": check_printallposts,
     "phpbbmodders/lastpostmobile": check_lastpostmobile,
+    "phpbbmodders/addbottop": check_addbottop,
     "phpbbmodders/quickmodtop": check_quickmodtop,
     "phpbbmodders/reassignthumbs": check_reassignthumbs,
     "rmcgirr83/removeextension": check_removeextension,

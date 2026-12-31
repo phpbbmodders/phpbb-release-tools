@@ -1669,6 +1669,22 @@ def shots_quickmodtop(board: Board, shoot: Shooter, args: argparse.Namespace) ->
     shoot.shot("quickmodtop-phone", url, admin=True, phone=True, selector="#page-body", prepare=open_quickmod)
 
 
+def shots_addbottop(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
+    """phpbbmodders/addbottop: the Add bot button above the list on the ACP's Manage bots page.
+
+    The whole page with both buttons, its top on a desktop, and the page on a
+    phone. A new board's own list of bots is enough, so it needs no --seed.
+    """
+    url = "adm/index.php?i=acp_bots&mode=bots&sid={sid}"
+
+    def wait(p) -> None:
+        p.wait_for_selector("#addbottop input[name=add]")
+    shoot.shot("addbottop-top", url, admin=True, prepare=wait)
+    shoot.shot("addbottop-full", url, admin=True, full_page=True, prepare=wait)
+    shoot.shot("addbottop-phone", url, admin=True, phone=True, prepare=lambda p: (
+        wait(p), p.locator("#main h1").first.evaluate("e => e.scrollIntoView()")))
+
+
 def shots_viewcountexempt(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
     """phpbbmodders/viewcountexempt: the ACP settings and the user permission.
 
@@ -2504,6 +2520,7 @@ SHOTS = {
     "phpbbmodders/posteripinviewtopic": shots_posteripinviewtopic,
     "phpbbmodders/printallposts": shots_printallposts,
     "phpbbmodders/lastpostmobile": shots_lastpostmobile,
+    "phpbbmodders/addbottop": shots_addbottop,
     "phpbbmodders/quickmodtop": shots_quickmodtop,
     "phpbbmodders/viewcountexempt": shots_viewcountexempt,
     "phpbbmodders/restorejumpbox": shots_restorejumpbox,

@@ -188,6 +188,8 @@ Saves PNG screenshots of an extension's or style's pages with [Playwright](https
 
 `phpbbmodders/quickmodtop` saves, as the admin, the busiest topic's top action bar with the Quick-mod tools button after Topic tools, and that dropdown open on a desktop and on a phone. Use `--seed` with seed-forum's standard fixtures, or `--seed-board` for phpBB 4.0.
 
+`phpbbmodders/addbottop` saves, as the admin, the top of ACP → System → Spiders/Robots with the extra **Add bot** button, the whole page with both buttons, and the page on a phone. It needs no `--seed`.
+
 `phpbbmodders/viewcountexempt` turns on both settings and saves, as the admin, the ACP settings page and the Misc tab of the Registered users group's permissions, with the extension's permission in it. It needs no `--seed`.
 
 `phpbbmodders/posteripinviewtopic` gives the busiest topic's posts the IP address 8.8.8.8 (seeded posts come from 127.0.0.1, which the extension hides) and saves, as the admin, the address in a post's profile column and its lookup popup. The lookup is real: the board asks ip-api.com, so the run needs internet access. Use `--seed` with seed-forum's standard fixtures.
