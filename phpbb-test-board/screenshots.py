@@ -1609,13 +1609,15 @@ def shots_printallposts(board: Board, shoot: Shooter, args: argparse.Namespace) 
 
 
 def shots_lastpostmobile(board: Board, shoot: Shooter, args: argparse.Namespace) -> None:
-    """phpbbmodders/lastpostmobile: the last post line under each forum on a phone.
+    """phpbbmodders/lastpostmobile: the last post line under each forum on a phone and a small tablet.
 
     Use --seed with seed-forum's bin/seed-standard-fixtures.php for forums
     with posts and a subforum. Saves the board index's first seeded category (the
-    one after a fresh board's own) on a phone, a forum's subforum list on a phone, and the same index category
+    one after a fresh board's own) on a phone and at 650px, a small tablet's
+    width, a forum's subforum list on a phone, and the same index category
     on a desktop, where the line stays hidden and the Last post column shows.
-    Each shot fails if the line is not shown (phone) or not hidden (desktop).
+    Each shot fails if the line is not shown (phone, tablet) or not hidden
+    (desktop).
     """
     def expect(shown: bool):
         def prepare(p) -> None:
@@ -1629,6 +1631,11 @@ def shots_lastpostmobile(board: Board, shoot: Shooter, args: argparse.Namespace)
                        "ORDER BY parent_id LIMIT 1")
     seeded_category = ".forabg >> nth=1"
     shoot.shot("lastpostmobile-index-phone", "index.php", phone=True, selector=seeded_category, prepare=expect(True))
+
+    def tablet(p) -> None:
+        p.set_viewport_size({"width": 650, "height": 900})
+        expect(True)(p)
+    shoot.shot("lastpostmobile-index-tablet", "index.php", selector=seeded_category, prepare=tablet)
     if parent:
         shoot.shot("lastpostmobile-subforums-phone", f"viewforum.php?f={parent[0][0]}", phone=True,
                    selector=".forabg", prepare=expect(True))
